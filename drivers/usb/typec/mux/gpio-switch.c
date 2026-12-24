@@ -8,12 +8,12 @@
  */
 
 #include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/kernel.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
-#include <linux/of_gpio.h>
 #include <linux/usb/typec_mux.h>
 
 struct gpio_typec_switch {
@@ -87,13 +87,11 @@ static int typec_switch_gpio_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int typec_switch_gpio_remove(struct platform_device *pdev)
+static void typec_switch_gpio_remove(struct platform_device *pdev)
 {
 	struct gpio_typec_switch *gpio_sw = platform_get_drvdata(pdev);
 
 	typec_switch_unregister(gpio_sw->sw);
-
-	return 0;
 }
 
 static const struct of_device_id of_typec_switch_gpio_match[] = {

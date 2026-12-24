@@ -21,7 +21,6 @@
 #include <linux/module.h>
 #include <linux/stmp_device.h>
 #include <linux/of.h>
-#include <linux/of_device.h>
 #include <linux/of_dma.h>
 #include <linux/list.h>
 #include <linux/dma/mxs-dma.h>
@@ -402,7 +401,6 @@ static int mxs_dma_alloc_chan_resources(struct dma_chan *chan)
 {
 	struct mxs_dma_chan *mxs_chan = to_mxs_dma_chan(chan);
 	struct mxs_dma_engine *mxs_dma = mxs_chan->mxs_dma;
-	struct device *dev = &mxs_dma->pdev->dev;
 	int ret;
 
 	mxs_chan->ccw = dma_pool_zalloc(mxs_chan->ccw_pool,
@@ -419,13 +417,9 @@ static int mxs_dma_alloc_chan_resources(struct dma_chan *chan)
 	if (ret)
 		goto err_irq;
 
-	ret = pm_runtime_get_sync(dev);
-	if (ret < 0) {
-		dev_err(dev, "Failed to enable clock\n");
-		goto err_clk;
-	}
-
+	pm_runtime_get_sync(mxs_dma->dma_device.dev);
 	mxs_dma_reset_chan(chan);
+	pm_runtime_put_sync(mxs_dma->dma_device.dev);
 
 	dma_async_tx_descriptor_init(&mxs_chan->desc, chan);
 	mxs_chan->desc.tx_submit = mxs_dma_tx_submit;
@@ -435,8 +429,6 @@ static int mxs_dma_alloc_chan_resources(struct dma_chan *chan)
 
 	return 0;
 
-err_clk:
-	free_irq(mxs_chan->chan_irq, mxs_dma);
 err_irq:
 	dma_pool_free(mxs_chan->ccw_pool, mxs_chan->ccw,
 		      mxs_chan->ccw_phys);
@@ -448,7 +440,6 @@ static void mxs_dma_free_chan_resources(struct dma_chan *chan)
 {
 	struct mxs_dma_chan *mxs_chan = to_mxs_dma_chan(chan);
 	struct mxs_dma_engine *mxs_dma = mxs_chan->mxs_dma;
-	struct device *dev = &mxs_dma->pdev->dev;
 
 	mxs_dma_disable_chan(chan);
 
@@ -456,10 +447,6 @@ static void mxs_dma_free_chan_resources(struct dma_chan *chan)
 
 	dma_pool_free(mxs_chan->ccw_pool, mxs_chan->ccw,
 		      mxs_chan->ccw_phys);
-
-	pm_runtime_mark_last_busy(dev);
-	pm_runtime_put_autosuspend(dev);
-
 }
 
 /*
@@ -682,25 +669,10 @@ static enum dma_status mxs_dma_tx_status(struct dma_chan *chan,
 	return mxs_chan->status;
 }
 
-static int mxs_dma_init_rpm(struct mxs_dma_engine *mxs_dma)
-{
-	struct device *dev = &mxs_dma->pdev->dev;
-
-	pm_runtime_enable(dev);
-	pm_runtime_set_autosuspend_delay(dev, MXS_DMA_RPM_TIMEOUT);
-	pm_runtime_use_autosuspend(dev);
-
-	return 0;
-}
-
 static int mxs_dma_init(struct mxs_dma_engine *mxs_dma)
 {
 	struct device *dev = &mxs_dma->pdev->dev;
 	int ret;
-
-	ret = mxs_dma_init_rpm(mxs_dma);
-	if (ret)
-		return ret;
 
 	ret = pm_runtime_get_sync(dev);
 	if (ret < 0) {
@@ -725,8 +697,7 @@ static int mxs_dma_init(struct mxs_dma_engine *mxs_dma)
 		mxs_dma->base + HW_APBHX_CTRL1 + STMP_OFFSET_REG_SET);
 
 err_out:
-	pm_runtime_mark_last_busy(dev);
-	pm_runtime_put_autosuspend(dev);
+	pm_runtime_put_sync_suspend(dev);
 	return ret;
 }
 
@@ -783,7 +754,6 @@ static int mxs_dma_probe(struct platform_device *pdev)
 	struct device_node *np = pdev->dev.of_node;
 	const struct mxs_dma_type *dma_type;
 	struct mxs_dma_engine *mxs_dma;
-	struct resource *iores;
 	struct dma_pool *ccw_pool;
 	int ret, i;
 
@@ -801,8 +771,7 @@ static int mxs_dma_probe(struct platform_device *pdev)
 	mxs_dma->type = dma_type->type;
 	mxs_dma->dev_id = dma_type->id;
 
-	iores = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	mxs_dma->base = devm_ioremap_resource(&pdev->dev, iores);
+	mxs_dma->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(mxs_dma->base))
 		return PTR_ERR(mxs_dma->base);
 
@@ -832,6 +801,8 @@ static int mxs_dma_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, mxs_dma);
 	mxs_dma->pdev = pdev;
+
+	devm_pm_runtime_enable(&pdev->dev);
 
 	ret = mxs_dma_init(mxs_dma);
 	if (ret)
@@ -877,6 +848,7 @@ static int mxs_dma_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_err(mxs_dma->dma_device.dev,
 			"failed to register controller\n");
+		return ret;
 	}
 
 	dev_info(mxs_dma->dma_device.dev, "initialized\n");
@@ -884,7 +856,7 @@ static int mxs_dma_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int mxs_dma_remove(struct platform_device *pdev)
+static void mxs_dma_remove(struct platform_device *pdev)
 {
 	struct mxs_dma_engine *mxs_dma = platform_get_drvdata(pdev);
 	int i;
@@ -898,8 +870,6 @@ static int mxs_dma_remove(struct platform_device *pdev)
 		tasklet_kill(&mxs_chan->tasklet);
 		mxs_chan->ccw_pool = NULL;
 	}
-
-	return 0;
 }
 
 #ifdef CONFIG_PM_SLEEP
@@ -917,6 +887,12 @@ static int mxs_dma_pm_resume(struct device *dev)
 	struct mxs_dma_engine *mxs_dma = dev_get_drvdata(dev);
 	int ret;
 
+	ret = pm_runtime_force_resume(dev);
+	if (ret) {
+		dev_err(dev, "failed to resume\n");
+		return ret;
+	}
+
 	ret = mxs_dma_init(mxs_dma);
 	if (ret)
 		return ret;
@@ -925,7 +901,7 @@ static int mxs_dma_pm_resume(struct device *dev)
 }
 #endif
 
-int mxs_dma_runtime_suspend(struct device *dev)
+static int mxs_dma_runtime_suspend(struct device *dev)
 {
 	struct mxs_dma_engine *mxs_dma = dev_get_drvdata(dev);
 
@@ -934,7 +910,7 @@ int mxs_dma_runtime_suspend(struct device *dev)
 	return 0;
 }
 
-int mxs_dma_runtime_resume(struct device *dev)
+static int mxs_dma_runtime_resume(struct device *dev)
 {
 	struct mxs_dma_engine *mxs_dma = dev_get_drvdata(dev);
 	int ret;
@@ -949,14 +925,14 @@ int mxs_dma_runtime_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops mxs_dma_pm_ops = {
-	SET_RUNTIME_PM_OPS(mxs_dma_runtime_suspend, mxs_dma_runtime_resume, NULL)
-	SET_SYSTEM_SLEEP_PM_OPS(mxs_dma_pm_suspend, mxs_dma_pm_resume)
+	RUNTIME_PM_OPS(mxs_dma_runtime_suspend, mxs_dma_runtime_resume, NULL)
+	SYSTEM_SLEEP_PM_OPS(mxs_dma_pm_suspend, mxs_dma_pm_resume)
 };
 
 static struct platform_driver mxs_dma_driver = {
 	.driver		= {
 		.name	= "mxs-dma",
-		.pm = &mxs_dma_pm_ops,
+		.pm = pm_ptr(&mxs_dma_pm_ops),
 		.of_match_table = mxs_dma_dt_ids,
 	},
 	.remove		= mxs_dma_remove,

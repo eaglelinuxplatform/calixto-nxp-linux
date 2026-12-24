@@ -30,6 +30,8 @@
 #define V4L2_CID_SECUREMODE		(V4L2_CID_USER_IMX_BASE + 7)
 #define V4L2_CID_SC_ENABLE		(V4L2_CID_USER_IMX_BASE + 8)
 
+#define V4L2_CID_IMX_G_MEMORY_USAGE	(V4L2_CID_USER_IMX_BASE + 9)
+
 #define V4L2_MAX_ROI_REGIONS		8
 struct v4l2_enc_roi_param {
 	struct v4l2_rect rect;
@@ -105,7 +107,6 @@ enum {
 
 /*codec format*/
 #define V4L2_PIX_FMT_AV1			v4l2_fourcc('A', 'V', '1', '0')	/* av1 */
-#define V4L2_PIX_FMT_RV				v4l2_fourcc('R', 'V', '0', '0')	/* rv */
 #define V4L2_PIX_FMT_AVS			v4l2_fourcc('A', 'V', 'S', '0')	/* avs */
 /*codec formats*/
 #endif	//#ifndef _UAPI__LINUX_IMX_VPU_H

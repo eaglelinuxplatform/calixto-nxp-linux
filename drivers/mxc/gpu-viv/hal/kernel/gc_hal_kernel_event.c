@@ -2,7 +2,7 @@
 *
 *    The MIT License (MIT)
 *
-*    Copyright (c) 2014 - 2022 Vivante Corporation
+*    Copyright (c) 2014 - 2024 Vivante Corporation
 *
 *    Permission is hereby granted, free of charge, to any person obtaining a
 *    copy of this software and associated documentation files (the "Software"),
@@ -26,7 +26,7 @@
 *
 *    The GPL License (GPL)
 *
-*    Copyright (C) 2014 - 2022 Vivante Corporation
+*    Copyright (C) 2014 - 2024 Vivante Corporation
 *
 *    This program is free software; you can redistribute it and/or
 *    modify it under the terms of the GNU General Public License
@@ -52,7 +52,6 @@
 *
 *****************************************************************************/
 
-
 #include "gc_hal_kernel_precomp.h"
 
 #ifdef __QNXNTO__
@@ -61,7 +60,7 @@
 
 #define _GC_OBJ_ZONE gcvZONE_EVENT
 
-#define gcdEVENT_ALLOCATION_COUNT (4096 / gcmSIZEOF(gcsHAL_INTERFACE))
+#define gcdEVENT_ALLOCATION_COUNT (1024 / gcmSIZEOF(gcsEVENT_INTERFACE))
 #define gcdEVENT_MIN_THRESHOLD    4
 
 /******************************************************************************
@@ -387,7 +386,7 @@ __RemoveRecordFromProcessDB(IN gckEVENT Event, IN gcsEVENT_PTR Record)
 
 static gceSTATUS
 _ReleaseVideoMemoryHandle(IN gckKERNEL Kernel, IN OUT gcsEVENT_PTR Record,
-                          IN OUT gcsHAL_INTERFACE *Interface)
+                          IN OUT gcsEVENT_INTERFACE *Interface)
 {
     gceSTATUS      status;
     gckVIDMEM_NODE nodeObject;
@@ -484,7 +483,7 @@ Out:
     return gcvSTATUS_OK;
 }
 
-void
+static void
 _SubmitTimerFunction(gctPOINTER Data)
 {
     gckEVENT event = (gckEVENT)Data;
@@ -496,6 +495,7 @@ _SubmitTimerFunction(gctPOINTER Data)
     eventAttr.broadcast = gcvTRUE;
 
     gcmkVERIFY_OK(gckEVENT_Submit(event, &eventAttr));
+
 }
 
 /******************************************************************************
@@ -948,7 +948,7 @@ OnError:
  **      Nothing.
  */
 gceSTATUS
-gckEVENT_AddListEx(IN gckEVENT Event, IN gcsHAL_INTERFACE_PTR Interface,
+gckEVENT_AddListEx(IN gckEVENT Event, IN gcsEVENT_INTERFACE_PTR Interface,
                    IN gceKERNEL_WHERE FromWhere, IN gctBOOL AllocateAllowed,
                    IN gctBOOL FromKernel, IN gctUINT32 ProcessID)
 {
@@ -999,6 +999,11 @@ gckEVENT_AddListEx(IN gckEVENT Event, IN gcsHAL_INTERFACE_PTR Interface,
         record->processID = ProcessID;
     else
         gcmkONERROR(gckOS_GetProcessID(&record->processID));
+
+    if (Interface->command == gcvHAL_UNLOCK_VIDEO_MEMORY && Interface->u.UnlockVideoMemory.mmu)
+        record->mmu = (gckMMU)gcmUINT64_TO_PTR(Interface->u.UnlockVideoMemory.mmu);
+    else
+        gcmkONERROR(gckKERNEL_GetCurrentMMU(Event->kernel, !FromKernel, record->processID, &record->mmu));
 
     if (FromKernel == gcvFALSE) {
         gcmkONERROR(__RemoveRecordFromProcessDB(Event, record));
@@ -1074,7 +1079,7 @@ OnError:
 }
 
 gceSTATUS
-gckEVENT_AddList(IN gckEVENT Event, IN gcsHAL_INTERFACE_PTR Interface,
+gckEVENT_AddList(IN gckEVENT Event, IN gcsEVENT_INTERFACE_PTR Interface,
                  IN gceKERNEL_WHERE FromWhere, IN gctBOOL AllocateAllowed,
                  IN gctBOOL FromKernel)
 {
@@ -1107,10 +1112,10 @@ gckEVENT_AddList(IN gckEVENT Event, IN gcsHAL_INTERFACE_PTR Interface,
  **      Nothing.
  */
 gceSTATUS
-gckEVENT_Unlock(IN gckEVENT Event, IN gceKERNEL_WHERE FromWhere, IN gctPOINTER Node)
+gckEVENT_Unlock(IN gckEVENT Event, IN gceKERNEL_WHERE FromWhere, gckMMU Mmu, IN gctPOINTER Node)
 {
     gceSTATUS        status;
-    gcsHAL_INTERFACE iface;
+    gcsEVENT_INTERFACE iface = {0};
 
     gcmkHEADER_ARG("Event=0x%x FromWhere=%d Node=0x%x",
                    Event, FromWhere, Node);
@@ -1120,9 +1125,10 @@ gckEVENT_Unlock(IN gckEVENT Event, IN gceKERNEL_WHERE FromWhere, IN gctPOINTER N
     gcmkVERIFY_ARGUMENT(Node != gcvNULL);
 
     /* Mark the event as an unlock. */
-    iface.command                           = gcvHAL_UNLOCK_VIDEO_MEMORY;
-    iface.u.UnlockVideoMemory.node          = gcmPTR_TO_UINT64(Node);
+    iface.command = gcvHAL_UNLOCK_VIDEO_MEMORY;
+    iface.u.UnlockVideoMemory.node = gcmPTR_TO_UINT64(Node);
     iface.u.UnlockVideoMemory.asynchroneous = 0;
+    iface.u.UnlockVideoMemory.mmu = gcmPTR_TO_UINT64(Mmu);
 
     /* Append it to the queue. */
     gcmkONERROR(gckEVENT_AddList(Event, &iface, FromWhere, gcvFALSE, gcvTRUE));
@@ -1162,7 +1168,7 @@ gceSTATUS
 gckEVENT_Signal(IN gckEVENT Event, IN gctSIGNAL Signal, IN gceKERNEL_WHERE FromWhere)
 {
     gceSTATUS        status;
-    gcsHAL_INTERFACE iface;
+    gcsEVENT_INTERFACE iface;
 
     gcmkHEADER_ARG("Event=0x%x Signal=0x%x FromWhere=%d",
                    Event, Signal, FromWhere);
@@ -1240,6 +1246,10 @@ gckEVENT_Submit(IN gckEVENT Event, IN gckEVENT_ATTR EventAttr)
 #endif
 #if gcdSECURITY
     gctPOINTER         reservedBuffer;
+#endif
+#if gcdCAPTURE_ONLY_MODE
+    gcsDATABASE_PTR database;
+    gctUINT32 processID;
 #endif
 
     gcmkHEADER_ARG("Event=0x%x", Event);
@@ -1396,11 +1406,27 @@ gckEVENT_Submit(IN gckEVENT Event, IN gckEVENT_ATTR EventAttr)
                 gcmkONERROR(gckCOMMAND_ExecuteMultiChannel(command, 0, 0, executeBytes));
             }
 
-#if gcdNULL_DRIVER || gcdCAPTURE_ONLY_MODE
+#if gcdNULL_DRIVER
             /* Notify immediately on infinite hardware. */
             gcmkONERROR(gckEVENT_Interrupt(Event, 1 << id));
 
             gcmkONERROR(gckEVENT_Notify(Event, 0, gcvNULL));
+#endif
+#if gcdCAPTURE_ONLY_MODE
+            gcmkONERROR(gckOS_GetProcessID(&processID));
+
+            if (processID) {
+                gckKERNEL_FindDatabase(command->kernel, processID, gcvFALSE, &database);
+
+                if (database && database->matchCaptureOnly) {
+                    if (Event->kernel) {
+                        /* Notify immediately on infinite hardware. */
+                        gcmkONERROR(gckEVENT_Interrupt(Event, 1 << id));
+
+                        gcmkONERROR(gckEVENT_Notify(Event, 0, gcvNULL));
+                    }
+                }
+            }
 #endif
         }
 
@@ -1595,7 +1621,7 @@ gckEVENT_Commit(IN gckEVENT Event, IN gcsQUEUE_PTR Queue,
     }
 
     if (Forced && Event->queueHead == gcvNULL) {
-        gcsHAL_INTERFACE iface;
+        gcsEVENT_INTERFACE iface;
 
         iface.command = gcvHAL_COMMIT_DONE;
 
@@ -1700,6 +1726,7 @@ gckEVENT_Notify(IN gckEVENT Event, IN gctUINT32 IDs,
     gctSIGNAL       signal;
     gctUINT         pending  = 0;
     gceEVENT_FAULT  fault    = gcvEVENT_NO_FAULT;
+    gckMMU mmu = gcvNULL;
 
 #if gcmIS_DEBUG(gcdDEBUG_TRACE)
     gctINT eventNumber = 0;
@@ -1923,9 +1950,17 @@ gckEVENT_Notify(IN gckEVENT Event, IN gctUINT32 IDs,
 
                 nodeObject = gcmUINT64_TO_PTR(record->info.u.UnlockVideoMemory.node);
 
+                if (record->processID) {
+                    status = gckKERNEL_GetCurrentMMU(Event->kernel, gcvTRUE, record->processID, &record->mmu);
+                    if (gcmIS_ERROR(status))
+                        record->mmu = gcvNULL;
+               }
+
+               if (record->mmu) {
                 /* Unlock, sync'ed. */
                 gcmkERR_BREAK(gckVIDMEM_NODE_Unlock(Event->kernel, nodeObject,
-                                                    record->processID, gcvNULL));
+                                                    record->mmu, gcvNULL));
+               }
 
                 /* Deref node. */
                 gcmkERR_BREAK(gckVIDMEM_NODE_DereferenceEx(Event->kernel, nodeObject, record->processID));
@@ -1998,6 +2033,12 @@ gckEVENT_Notify(IN gckEVENT Event, IN gctUINT32 IDs,
             case gcvHAL_COMMIT_DONE:
                 break;
 
+            case gcvHAL_DESTROY_MMU:
+                mmu = gcmUINT64_TO_PTR(record->info.u.DestroyMmu.mmu);
+                if (mmu)
+                    gcmkERR_BREAK(gckMMU_DestroyProcessMMU(mmu));
+
+                break;
             default:
                 /* Invalid argument. */
                 gcmkTRACE_ZONE_N(gcvLEVEL_ERROR, gcvZONE_EVENT, gcmSIZEOF(record->info.command),

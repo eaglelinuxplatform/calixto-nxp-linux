@@ -511,7 +511,6 @@ static int pxp_clear_wb_work_func(struct mxc_epdc_fb_data *fb_data);
 static int epdc_working_buffer_update(struct mxc_epdc_fb_data *fb_data,
 				      struct update_data_list *upd_data_list,
 				      struct mxcfb_rect *update_region);
-extern void pxp_get_collision_info(struct pxp_collision_info *info);
 
 #ifdef DEBUG
 static void dump_pxp_config(struct mxc_epdc_fb_data *fb_data,
@@ -4768,7 +4767,7 @@ static void mxc_epdc_fb_fw_handler(const struct firmware *fw,
 	struct mxcfb_waveform_data_file *wv_file;
 	int wv_data_offs;
 	int i;
-	struct mxcfb_update_data update;
+	struct mxcfb_update_data update = { 0 };
 	struct mxcfb_update_marker_data upd_marker_data;
 	struct fb_var_screeninfo *screeninfo = &fb_data->epdc_fb_var;
 	u32 xres, yres;
@@ -4922,6 +4921,7 @@ static void mxc_epdc_fb_fw_handler(const struct firmware *fw,
 	update.temp = TEMP_USE_AMBIENT;
 	update.flags = 0;
 	update.dither_mode = 0;
+	update.quant_bit = 0;
 
 	upd_marker_data.update_marker = update.update_marker;
 
@@ -4969,7 +4969,7 @@ static ssize_t store_update(struct device *device,
 			     struct device_attribute *attr,
 			     const char *buf, size_t count)
 {
-	struct mxcfb_update_data update;
+	struct mxcfb_update_data update = { 0 };
 	struct fb_info *info = dev_get_drvdata(device);
 	struct mxc_epdc_fb_data *fb_data = (struct mxc_epdc_fb_data *)info;
 
@@ -4979,6 +4979,8 @@ static ssize_t store_update(struct device *device,
 		update.waveform_mode = fb_data->wv_modes.mode_gc16;
 	else if (strncmp(buf, "gc4", 3) == 0)
 		update.waveform_mode = fb_data->wv_modes.mode_gc4;
+	else
+		update.waveform_mode = fb_data->wv_modes.mode_du;
 
 	/* Now, request full screen update */
 	update.update_region.left = 0;
@@ -4996,7 +4998,7 @@ static ssize_t store_update(struct device *device,
 }
 
 static struct device_attribute fb_attrs[] = {
-	__ATTR(update, S_IRUGO|S_IWUSR, NULL, store_update),
+	__ATTR(update, S_IWUSR, NULL, store_update),
 };
 
 static const struct of_device_id imx_epdc_dt_ids[] = {
@@ -5034,7 +5036,6 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 	phandle phandle;
 	u32 out_val[3];
 	int enable_gpio;
-	enum of_gpio_flags flag;
 	unsigned short *wk_p;
 
 	if (!np)
@@ -5074,7 +5075,7 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 	}
 
 	if (of_find_property(np, "en-gpios", NULL)) {
-		enable_gpio = of_get_named_gpio_flags(np, "en-gpios", 0, &flag);
+		enable_gpio = of_get_named_gpio(np, "en-gpios", 0);
 		if (enable_gpio == -EPROBE_DEFER) {
 			dev_info(&pdev->dev, "GPIO requested is not"
 				"here yet, deferring the probe\n");
@@ -5086,8 +5087,6 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 
 			ret = devm_gpio_request_one(&pdev->dev,
 						    enable_gpio,
-						    (flag & OF_GPIO_ACTIVE_LOW)
-						    ? GPIOF_OUT_INIT_LOW :
 						    GPIOF_OUT_INIT_HIGH,
 						    "en_pins");
 			if (ret) {
@@ -5309,7 +5308,6 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 	info->var.activate = FB_ACTIVATE_NOW;
 	info->pseudo_palette = fb_data->pseudo_palette;
 	info->screen_size = info->fix.smem_len;
-	info->flags = FBINFO_FLAG_DEFAULT;
 
 	mxc_epdc_fb_set_fix(info);
 
@@ -5603,9 +5601,6 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 		fb_data->vneg_regulator = NULL;
 	}
 
-	if (device_create_file(info->dev, &fb_attrs[0]))
-		dev_err(&pdev->dev, "Unable to create file from fb_attrs\n");
-
 	fb_data->cur_update = NULL;
 
 	mutex_init(&fb_data->queue_mutex);
@@ -5724,6 +5719,9 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 		goto out_lutmap;
 	}
 
+	if (device_create_file(info->dev, &fb_attrs[0]))
+		dev_err(&pdev->dev, "Unable to create file from fb_attrs\n");
+
 	g_fb_data = fb_data;
 
 	pm_runtime_enable(fb_data->dev);
@@ -5772,7 +5770,7 @@ out:
 	return ret;
 }
 
-static int mxc_epdc_fb_remove(struct platform_device *pdev)
+static void mxc_epdc_fb_remove(struct platform_device *pdev)
 {
 	struct update_data_list *plist, *temp_list;
 	struct mxc_epdc_fb_data *fb_data = platform_get_drvdata(pdev);
@@ -5827,8 +5825,6 @@ static int mxc_epdc_fb_remove(struct platform_device *pdev)
 		regmap_update_bits(fb_data->gpr, fb_data->req_gpr,
 			1 << fb_data->req_bit, 1 << fb_data->req_bit);
 	platform_set_drvdata(pdev, NULL);
-
-	return 0;
 }
 
 #ifdef CONFIG_PM_SLEEP

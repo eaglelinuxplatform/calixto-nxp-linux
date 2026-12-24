@@ -39,7 +39,9 @@
 #endif
 
 #include <linux/string.h>
+#include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/net_tstamp.h>
 #include <linux/fsl/ptp_qoriq.h>
 
@@ -272,13 +274,11 @@ static void dpa_get_wol(struct net_device *net_dev, struct ethtool_wolinfo *wol)
 	wol->supported = 0;
 	wol->wolopts = 0;
 
-	if (!priv->wol || !device_can_wakeup(net_dev->dev.parent))
-		return;
+	if (device_can_wakeup(net_dev->dev.parent))
+		wol->supported |= WAKE_MAGIC;
 
-	if (priv->wol & DPAA_WOL_MAGIC) {
-		wol->supported = WAKE_MAGIC;
-		wol->wolopts = WAKE_MAGIC;
-	}
+	if (priv->wol & DPAA_WOL_MAGIC)
+		wol->wolopts |= WAKE_MAGIC;
 }
 
 static int dpa_set_wol(struct net_device *net_dev, struct ethtool_wolinfo *wol)
@@ -312,7 +312,7 @@ static int dpa_set_wol(struct net_device *net_dev, struct ethtool_wolinfo *wol)
 }
 #endif
 
-static int dpa_get_eee(struct net_device *net_dev, struct ethtool_eee *et_eee)
+static int dpa_get_eee(struct net_device *net_dev, struct ethtool_keee *et_eee)
 {
 	struct dpa_priv_s *priv;
 
@@ -330,7 +330,7 @@ static int dpa_get_eee(struct net_device *net_dev, struct ethtool_eee *et_eee)
 	return phy_ethtool_get_eee(priv->mac_dev->phy_dev, et_eee);
 }
 
-static int dpa_set_eee(struct net_device *net_dev, struct ethtool_eee *et_eee)
+static int dpa_set_eee(struct net_device *net_dev, struct ethtool_keee *et_eee)
 {
 	struct dpa_priv_s *priv;
 
@@ -495,7 +495,7 @@ static void dpa_get_strings(struct net_device *net_dev, u32 stringset, u8 *data)
 }
 
 static int dpaa_get_ts_info(struct net_device *net_dev,
-			    struct ethtool_ts_info *info)
+			    struct kernel_ethtool_ts_info *info)
 {
 	struct dpa_priv_s *priv = netdev_priv(net_dev);
 	struct device *dev = priv->mac_dev->dev;

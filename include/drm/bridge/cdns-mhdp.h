@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Copyright (C) Fuzhou Rockchip Electronics Co.Ltd
+ * Copyright (C) Rockchip Electronics Co., Ltd.
  * Author: Chris Zhong <zyw@rock-chips.com>
  *
  * This software is licensed under the terms of the GNU General Public
@@ -93,7 +93,7 @@
 #define SOURCE_PIF_PKT_ALLOC_WR_EN	0x30830
 #define SOURCE_PIF_SW_RESET		0x30834
 
-/* bellow registers need access by mailbox */
+/* below registers need access by mailbox */
 /* source phy comp */
 #define PHY_DATA_SEL			0x0818
 #define LANES_CONFIG			0x0814
@@ -383,8 +383,7 @@
 #define DPTX_I2C_READ              0x15
 #define DPTX_I2C_WRITE             0x16
 #define DPTX_GET_LAST_I2C_STATUS   0x17
-
-
+#define DPTX_SET_AUX_MAX_DEFER_TRIES 0x19
 
 /* HDMI TX opcode */
 #define HDMI_TX_READ				0x00
@@ -769,7 +768,7 @@ struct cdns_mhdp_device {
 	struct platform_device	*audio_pdev;
 	struct audio_info	audio_info;
 
-	struct cdns_mhdp_bridge	bridge;
+	struct cdns_mhdp_bridge	*bridge;
 	struct phy		*phy;
 
 	struct video_info	video_info;
@@ -781,6 +780,7 @@ struct cdns_mhdp_device {
 	struct delayed_work hotplug_work;
 
 	u32 lane_mapping;
+	u32 i2c_over_aux_retries;
 	bool link_up;
 	bool force_disconnected_sts;
 	bool power_up;
@@ -815,6 +815,7 @@ struct cdns_mhdp_device {
 			struct cdns_mhdp_cec cec;
 			u32 char_rate;
 			u32 hdmi_type;
+			bool hdr_enable;
 		} hdmi;
 	};
 	const struct cdns_plat_data *plat_data;
@@ -850,6 +851,7 @@ int cdns_mhdp_train_link(struct cdns_mhdp_device *mhdp);
 int cdns_mhdp_set_video_status(struct cdns_mhdp_device *mhdp, int active);
 int cdns_mhdp_config_video(struct cdns_mhdp_device *mhdp);
 int cdns_mhdp_apb_conf(struct cdns_mhdp_device *mhdp, u8 sel);
+int cdns_mhdp_set_maximum_defer_retry(struct cdns_mhdp_device *mhdp, int msg);
 
 /* Audio */
 int cdns_mhdp_audio_stop(struct cdns_mhdp_device *mhdp,
@@ -879,7 +881,9 @@ int cdns_mhdp_mailbox_validate_receive(struct cdns_mhdp_device *mhdp,
 					      u8 module_id, u8 opcode,
 					      u16 req_size);
 void cdns_mhdp_infoframe_set(struct cdns_mhdp_device *mhdp,
-					u8 entry_id, u8 packet_len, u8 *packet, u8 packet_type);
+			     u8 entry_id, u8 packet_len, u8 *packet, u8 packet_type);
+void cdns_mhdp_infoframe_remove(struct cdns_mhdp_device *mhdp,
+				u8 entry_id, u8 packet_type);
 int cdns_hdmi_get_edid_block(void *data, u8 *edid, u32 block, size_t length);
 int cdns_hdmi_scdc_read(struct cdns_mhdp_device *mhdp, u8 addr, u8 *data);
 int cdns_hdmi_scdc_write(struct cdns_mhdp_device *mhdp, u8 addr, u8 value);
@@ -913,9 +917,7 @@ int cdns_hdmi_set_plugged_cb(struct cdns_mhdp_device *mhdp, hdmi_codec_plugged_c
 			     struct device *codec_dev);
 
 /* CEC */
-#ifdef CONFIG_DRM_CDNS_HDMI_CEC
 int cdns_mhdp_register_cec_driver(struct cdns_mhdp_cec *cec);
 int cdns_mhdp_unregister_cec_driver(struct cdns_mhdp_cec *cec);
-#endif
 
 #endif /* CDNS_MHDP_H_ */

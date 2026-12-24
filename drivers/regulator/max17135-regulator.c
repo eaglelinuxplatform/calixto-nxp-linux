@@ -745,7 +745,7 @@ static int max17135_regulator_probe(struct platform_device *pdev)
 		config.driver_data = max17135;
 		config.of_node = pdata->regulators[i].reg_node;
 
-		rdev[i] = regulator_register(&max17135_reg[id], &config);
+		rdev[i] = regulator_register(config.dev, &max17135_reg[id], &config);
 		if (IS_ERR(rdev[i])) {
 			ret = PTR_ERR(rdev[i]);
 			dev_err(&pdev->dev, "regulator init failed for %d\n",
@@ -769,7 +769,7 @@ err:
 	return ret;
 }
 
-static int max17135_regulator_remove(struct platform_device *pdev)
+static void max17135_regulator_remove(struct platform_device *pdev)
 {
 	struct max17135_data *priv = platform_get_drvdata(pdev);
 	struct regulator_dev **rdev = priv->rdev;
@@ -777,7 +777,6 @@ static int max17135_regulator_remove(struct platform_device *pdev)
 
 	for (i = 0; i < priv->num_regulators; i++)
 		regulator_unregister(rdev[i]);
-	return 0;
 }
 
 static const struct platform_device_id max17135_pmic_id[] = {

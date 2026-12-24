@@ -41,10 +41,20 @@
 #define FORCE_IDR			(1<<5)
 #define UPDATE_INFO			(1<<6)
 #define ERROR_BUFFER_FLAG		(1 << 7)
+#define RECT_ROI_UPDATE		(1 << 8)
 
 #define VSI_V4L2_MAX_ROI_REGIONS			8
 #define VSI_V4L2_MAX_ROI_REGIONS_H1		2
 #define VSI_V4L2_MAX_IPCM_REGIONS			2
+
+#define VSI_TEST_SET(tgt, newval, change)		\
+	do { \
+		typeof(newval) _newval = (newval); \
+		if ((tgt) != (_newval)) { \
+			(tgt) = (_newval); \
+			(change) = 1; \
+		} \
+	} while (0)
 
 /******************	communication with v4l2 driver. ***********/
 
@@ -53,8 +63,8 @@ struct vsi_v4l2_dev_info {
 	s32 enc_corenum;
 	s32 enc_isH1;
 	u32 max_dec_resolution;
-	ulong decformat;		//hw_dec_formats
-	ulong encformat;		//hw_enc_formats
+	u64 decformat;		//hw_dec_formats
+	u64 encformat;		//hw_enc_formats
 };
 
 /* daemon ioctl id definitions */
@@ -101,37 +111,39 @@ enum v4l2_daemon_cmd_id {
 	/*  every command should mark which kind of parameters is valid.
 	 *      For example, V4L2_DAEMON_VIDIOC_BUF_RDY can contains input or output buffers.
 	 *          also it can contains other parameters.  */
-	V4L2_DAEMON_VIDIOC_STREAMON = 0,//for streamon and start
-	V4L2_DAEMON_VIDIOC_BUF_RDY,
-	V4L2_DAEMON_VIDIOC_CMD_STOP, //this is for flush.
-	V4L2_DAEMON_VIDIOC_DESTROY_ENC,	//enc destroy
-	V4L2_DAEMON_VIDIOC_ENC_RESET,	//enc reset, as in spec
+	V4L2_DAEMON_VIDIOC_STREAMON               = 0,//for streamon and start
+	V4L2_DAEMON_VIDIOC_BUF_RDY                = 1,
+	V4L2_DAEMON_VIDIOC_CMD_STOP               = 2, //this is for flush.
+	V4L2_DAEMON_VIDIOC_DESTROY_ENC            = 3,	//enc destroy
+	V4L2_DAEMON_VIDIOC_ENC_RESET              = 4,	//enc reset, as in spec
 	//above are enc cmds
 
-	V4L2_DAEMON_VIDIOC_FAKE,//fake command.
+	V4L2_DAEMON_VIDIOC_FAKE                   = 5,//fake command.
 
 	/*Below is for decoder*/
-	V4L2_DAEMON_VIDIOC_S_EXT_CTRLS,
-	V4L2_DAEMON_VIDIOC_RESET_BITRATE,
-	V4L2_DAEMON_VIDIOC_CHANGE_RES,
-	V4L2_DAEMON_VIDIOC_G_FMT,
-	V4L2_DAEMON_VIDIOC_S_SELECTION,
-	V4L2_DAEMON_VIDIOC_S_FMT,
-	V4L2_DAEMON_VIDIOC_PACKET, // tell daemon a frame is ready.
-	V4L2_DAEMON_VIDIOC_STREAMON_CAPTURE,//for streamon and start
-	V4L2_DAEMON_VIDIOC_STREAMON_OUTPUT,
-	V4L2_DAEMON_VIDIOC_STREAMOFF_CAPTURE,
-	V4L2_DAEMON_VIDIOC_STREAMOFF_OUTPUT,
-	V4L2_DAEMON_VIDIOC_CMD_START,
-	V4L2_DAEMON_VIDIOC_FRAME,
-	V4L2_DAEMON_VIDIOC_DESTROY_DEC,
+	V4L2_DAEMON_VIDIOC_S_EXT_CTRLS            = 6,
+	V4L2_DAEMON_VIDIOC_RESET_BITRATE          = 7,
+	V4L2_DAEMON_VIDIOC_CHANGE_RES             = 8,
+	V4L2_DAEMON_VIDIOC_G_FMT                  = 9,
+	V4L2_DAEMON_VIDIOC_S_SELECTION            = 10,
+	V4L2_DAEMON_VIDIOC_S_FMT                  = 11,
+	V4L2_DAEMON_VIDIOC_PACKET                 = 12, // tell daemon a frame is ready.
+	V4L2_DAEMON_VIDIOC_STREAMON_CAPTURE       = 13,//for streamon and start
+	V4L2_DAEMON_VIDIOC_STREAMON_OUTPUT        = 14,
+	V4L2_DAEMON_VIDIOC_STREAMOFF_CAPTURE      = 15,
+	V4L2_DAEMON_VIDIOC_STREAMOFF_OUTPUT       = 16,
+	V4L2_DAEMON_VIDIOC_CMD_START              = 17,
+	V4L2_DAEMON_VIDIOC_FRAME                  = 18,
+	V4L2_DAEMON_VIDIOC_DESTROY_DEC            = 19,
 
-	V4L2_DAEMON_VIDIOC_EXIT,		//daemon should exit itself
-	V4L2_DAEMON_VIDIOC_PICCONSUMED,
-	V4L2_DAEMON_VIDIOC_CROPCHANGE,
-	V4L2_DAEMON_VIDIOC_WARNONOPTION,
-	V4L2_DAEMON_VIDIOC_STREAMOFF_CAPTURE_DONE,
-	V4L2_DAEMON_VIDIOC_STREAMOFF_OUTPUT_DONE,
+	V4L2_DAEMON_VIDIOC_EXIT                   = 20,		//daemon should exit itself
+	V4L2_DAEMON_VIDIOC_PICCONSUMED            = 21,
+	V4L2_DAEMON_VIDIOC_CROPCHANGE             = 22,
+	V4L2_DAEMON_VIDIOC_WARNONOPTION           = 23,
+	V4L2_DAEMON_VIDIOC_STREAMOFF_CAPTURE_DONE = 24,
+	V4L2_DAEMON_VIDIOC_STREAMOFF_OUTPUT_DONE  = 25,
+	V4L2_DAEMON_VIDIOC_LINEAR_ALLOC           = 26,
+	V4L2_DAEMON_VIDIOC_LINEAR_FREE            = 27,
 	V4L2_DAEMON_VIDIOC_TOTAL_AMOUNT,
 };
 
@@ -206,27 +218,30 @@ enum {
 	WARN_LEVEL,				//current level cant't work with media setting and be updated by enc
 };
 
+typedef u64 kaddr_t;	//kernel pointer in vsi_v4l2_msg, shouldn't use
 struct v4l2_daemon_enc_buffers {
 	/*IO*/
 	s32 inbufidx;	 //from v4l2 driver, don't modify it
 	s32 outbufidx;	 //-1:invalid, other:valid.
 
-	dma_addr_t busLuma;
+	u64 busLuma;
 	s32 busLumaSize;
-	dma_addr_t busChromaU;
+	u64 busChromaU;
 	s32 busChromaUSize;
-	dma_addr_t busChromaV;
+	u64 busChromaV;
 	s32 busChromaVSize;
 
-	dma_addr_t busLumaOrig;
-	dma_addr_t busChromaUOrig;
-	dma_addr_t busChromaVOrig;
+	u64 busLumaOrig;
+	u64 busChromaUOrig;
+	u64 busChromaVOrig;
 
-	dma_addr_t busOutBuf;
+	u64 busOutBuf;
 	u32 outBufSize;
 
 	u32 bytesused;	//valid bytes in buffer from user app.
 	s64 timestamp;
+	u32 average_qp;
+	u64 process_time;
 };
 
 struct v4l2_daemon_enc_general_cmd {
@@ -259,10 +274,17 @@ struct v4l2_daemon_enc_general_cmd {
 	s32 scaledOutputFormat;
 
 	s32 codecFormat;
+
+	u32 extraFillLeft;
+	u32 extraFillTop;
+	u32 extraFillLRight;
+	u32 extraFillBottom;
 };
 
 struct v4l2_daemon_enc_h26x_cmd {
-	s32 valid;//0:invalid, 1:valid.
+	u32 sample_aspect_ratio_width : 16;
+	u32 sample_aspect_ratio_height : 16;
+
 	s32 byteStream;      //byteStream
 
 	s32 enableCabac;      /* [0,1] H.264 entropy coding mode, 0 for CAVLC, 1 for CABAC */
@@ -293,11 +315,11 @@ struct v4l2_daemon_enc_h26x_cmd {
 	s32 ipcmAreaRight[VSI_V4L2_MAX_IPCM_REGIONS];
 
 	s32 ipcmMapEnable;    //ipcm map
-	u8 *ipcmMapBuf;
+	kaddr_t ipcmMapBuf;       //should not use
 
 	s32 skipMapEnable;      //skip map
 	s32 skipMapBlockUnit;
-	u8 *skipMapBuf;
+	kaddr_t skipMapBuf;       //should not use
 
 	s32 roiAreaEnable[VSI_V4L2_MAX_ROI_REGIONS]; //8 roi for H2, 2 roi for H1
 	s32 roiAreaTop[VSI_V4L2_MAX_ROI_REGIONS];
@@ -311,8 +333,8 @@ struct v4l2_daemon_enc_h26x_cmd {
 	u32 roiMapDeltaQpEnable;
 	u32 RoiCuCtrlVer;
 	u32 RoiQpDeltaVer;
-	u8 *roiMapDeltaQpBuf;
-	u8 *cuCtrlInfoBuf;
+	kaddr_t roiMapDeltaQpBuf; //should not use
+	kaddr_t cuCtrlInfoBuf;    //should not use
 
 	/* Rate control parameters */
 	s32 hrdConformance;
@@ -372,10 +394,10 @@ struct v4l2_daemon_enc_h26x_cmd {
 	s32 ssim;
 
 	s32 sei;      //sei
-	s8 *userData;
+	kaddr_t userData; //should not use
 
 	u32 gopSize;      //gop
-	s8 *gopCfg;
+	kaddr_t gopCfg;   //should not use
 	u32 gopLowdelay;
 	s32 outReconFrame;
 
@@ -504,16 +526,16 @@ struct v4l2_daemon_dec_buffers {
 	s32 inbufidx;	 //from v4l2 driver, don't modify it
 	s32 outbufidx;	 //-1:invalid, other:valid.
 
-	dma_addr_t busInBuf;
+	u64 busInBuf;
 	u32 inBufSize;
 	s32 inputFormat;  //input format
 	s32 srcwidth;      //encode width
 	s32 srcheight;      //encode height
 //infer output
-	dma_addr_t busOutBuf;	//for Y or YUV
-	s32    OutBufSize;
-	dma_addr_t busOutBufUV;
-	s32    OutUVBufSize;
+	u64 busOutBuf;	//for Y or YUV
+	s32 OutBufSize;
+	u64 busOutBufUV;
+	s32 OutUVBufSize;
 	s32 outBufFormat;
 	s32 output_width;
 	s32 output_height;
@@ -521,14 +543,16 @@ struct v4l2_daemon_dec_buffers {
 	s32 output_hstride;
 	s32 outputPixelDepth;
 
-	dma_addr_t rfc_luma_offset;
-	dma_addr_t rfc_chroma_offset;
+	u64 rfc_luma_offset;
+	u64 rfc_chroma_offset;
 
 	u32 bytesused;	//valid bytes in buffer from user app.
 	s64 timestamp;
 
 	s32 no_reordering_decoding;
 	s32 securemode_on;
+
+	u64 process_time;
 };
 
 //stub struct
@@ -606,8 +630,8 @@ struct v4l2_daemon_dec_params {
 struct vsi_v4l2_msg_hdr {
 	s32 size;
 	s32 error;
-	ulong seq_id;
-	ulong inst_id;
+	u64 seq_id;
+	u64 inst_id;
 	enum v4l2_daemon_cmd_id cmd_id;
 	enum v4l2_daemon_codec_fmt codec_fmt;
 	s32 param_type;
@@ -616,8 +640,8 @@ struct vsi_v4l2_msg_hdr {
 struct vsi_v4l2_msg {
 	s32 size;
 	s32 error;
-	ulong seq_id;
-	ulong inst_id;
+	u64 seq_id;
+	u64 inst_id;
 	enum v4l2_daemon_cmd_id cmd_id;
 	enum v4l2_daemon_codec_fmt codec_fmt;
 	u32 param_type;
@@ -626,6 +650,7 @@ struct vsi_v4l2_msg {
 	union {
 		struct v4l2_daemon_enc_params enc_params;
 		struct v4l2_daemon_dec_params dec_params;
+		u32 linear_size;
 	} params;
 };
 

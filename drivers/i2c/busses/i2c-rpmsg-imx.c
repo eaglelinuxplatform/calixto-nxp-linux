@@ -87,6 +87,7 @@
 #define I2C_RPMSG_TYPE_RESPONSE			0x01
 #define I2C_RPMSG_COMMAND_READ			0x00
 #define I2C_RPMSG_COMMAND_WRITE			0x01
+#define I2C_RPMSG_COMMAND_WRITE_READ		0x02
 #define I2C_RPMSG_PRIORITY			0x01
 
 #define I2C_RPMSG_M_STOP			0x0200
@@ -94,6 +95,7 @@
 struct i2c_rpmsg_devtype_data {
 	unsigned int max_buf_size;
 	bool dynamic_buffer_support;
+	bool support_write_read_command;
 };
 
 struct i2c_rpmsg_msg {
@@ -115,6 +117,8 @@ struct i2c_rpmsg_info {
 	const struct i2c_rpmsg_devtype_data *devtype_data;
 	struct completion cmd_complete;
 	struct mutex lock;
+	struct workqueue_struct *wq;
+	struct work_struct work;
 
 	u8 bus_id;
 	u16 addr;
@@ -150,7 +154,7 @@ static int i2c_rpmsg_cb(struct rpmsg_device *rpdev, void *data, int len,
 	}
 
 	/* Receive Success */
-	i2c_rpmsg.msg = msg;
+	*i2c_rpmsg.msg = *msg;
 
 	complete(&i2c_rpmsg.cmd_complete);
 
@@ -239,7 +243,7 @@ static int i2c_rpmsg_read(struct i2c_msg *msg, struct i2c_rpmsg_info *info,
 	return msg->len;
 }
 
-int i2c_rpmsg_write(struct i2c_msg *msg, struct i2c_rpmsg_info *info,
+static int i2c_rpmsg_write(struct i2c_msg *msg, struct i2c_rpmsg_info *info,
 						int bus_id, bool is_last)
 {
 	int i, ret;
@@ -283,46 +287,96 @@ int i2c_rpmsg_write(struct i2c_msg *msg, struct i2c_rpmsg_info *info,
 	return ret;
 }
 
-static int i2c_rpmsg_probe(struct rpmsg_device *rpdev)
+/*
+ * i2c_rpmsg_write_read - Combined write-then-read via single RPMSG message.
+ *
+ * This sends both msg[0] (write: register address) and msg[1] (read: data)
+ * information to the MCU in one RPMSG transaction. The MCU will perform a
+ * single combined I2C transfer (write sub-address + repeated-START + read).
+ *
+ * RPMSG message layout for WRITE_READ command (Linux -> MCU):
+ *   header.cmd          = I2C_RPMSG_COMMAND_WRITE_READ (0x02)
+ *   bus_id              = I2C bus number
+ *   ret_val             = wmsg->len (write data length / sub-address size)
+ *                         Maps to MCU payload 'reserved' field.
+ *   addr                = slave address (same for both msgs)
+ *   flags               = rmsg->flags | I2C_RPMSG_M_STOP
+ *   len                 = wmsg->len + rmsg->len (total, for send size calc)
+ *   buf[0..wmsg->len-1] = wmsg->buf (write data: register/sub-address bytes)
+ *
+ * MCU extracts:
+ *   txLen  = reserved (= ret_val) = write data length
+ *   rxLen  = len - txLen = read data length
+ *   subAddr = buf[0..txLen-1]
+ *
+ * MCU response (MCU -> Linux):
+ *   len                 = number of bytes read (rxLen)
+ *   buf[0..len-1]       = read data
+ */
+static int i2c_rpmsg_write_read(struct i2c_msg *wmsg, struct i2c_msg *rmsg,
+				struct i2c_rpmsg_info *info, int bus_id, bool is_last)
 {
-	int ret = 0;
+	int ret;
+	struct i2c_rpmsg_msg rpmsg_msg;
 
-	if (!rpdev) {
-		dev_info(&rpdev->dev, "%s failed, rpdev=NULL\n", __func__);
+	if (!info->rpdev)
+		return -EINVAL;
+
+	if (wmsg->len > U8_MAX) {
+		dev_err(&info->rpdev->dev, "%s: wmsg->len %d overflows u8\n",
+			__func__, wmsg->len);
 		return -EINVAL;
 	}
 
-	i2c_rpmsg.rpdev = rpdev;
+	if (rmsg->len + wmsg->len > info->devtype_data->max_buf_size) {
+		dev_err(&info->rpdev->dev,
+			"%s failed: wlen=%d rlen=%d exceeds max %d\n",
+			__func__, wmsg->len, rmsg->len, info->devtype_data->max_buf_size);
+		return -EINVAL;
+	}
 
-	mutex_init(&i2c_rpmsg.lock);
-	init_completion(&i2c_rpmsg.cmd_complete);
+	memset(&rpmsg_msg, 0, sizeof(struct i2c_rpmsg_msg));
+	rpmsg_msg.header.cate = I2C_RPMSG_CATEGORY;
+	rpmsg_msg.header.major = I2C_RPMSG_VERSION;
+	rpmsg_msg.header.minor = I2C_RPMSG_VERSION >> 8;
+	rpmsg_msg.header.type = I2C_RPMSG_TYPE_REQUEST;
+	rpmsg_msg.header.cmd = I2C_RPMSG_COMMAND_WRITE_READ;
+	rpmsg_msg.header.reserved[0] = I2C_RPMSG_PRIORITY;
+	rpmsg_msg.bus_id = bus_id;
 
-	dev_info(&rpdev->dev, "new channel: 0x%x -> 0x%x!\n",
-						rpdev->src, rpdev->dst);
+	rpmsg_msg.ret_val = (u8)wmsg->len;
+	rpmsg_msg.flags = rmsg->flags;
+	rpmsg_msg.addr = wmsg->addr;
+	if (is_last)
+		rpmsg_msg.flags |= I2C_RPMSG_M_STOP;
 
-	return ret;
+	/*
+	 * ret_val maps to MCU payload 'reserved' field = write data length.
+	 * len = wmsg->len + rmsg->len ensures rpmsg_xfer sends enough bytes
+	 * to cover write data in buf[]. MCU derives rxLen = len - reserved.
+	 */
+	rpmsg_msg.len = wmsg->len + rmsg->len;
+
+	/* Pack msg[0] write data (sub-address / register address) into buf */
+	memcpy(rpmsg_msg.buf, wmsg->buf, wmsg->len);
+
+	reinit_completion(&info->cmd_complete);
+
+	ret = rpmsg_xfer(&rpmsg_msg, info);
+	if (ret)
+		return ret;
+
+	if (!info->msg || info->msg->len != rmsg->len) {
+		dev_err(&info->rpdev->dev,
+			"%s failed: %d\n", __func__, -EPROTO);
+		return -EPROTO;
+	}
+
+	/* Copy read data from MCU response into msg[1].buf */
+	memcpy(rmsg->buf, info->msg->buf, info->msg->len);
+
+	return rmsg->len;
 }
-
-static void i2c_rpmsg_remove(struct rpmsg_device *rpdev)
-{
-	i2c_rpmsg.rpdev = NULL;
-	dev_info(&rpdev->dev, "i2c rpmsg driver is removed\n");
-}
-
-static struct rpmsg_device_id i2c_rpmsg_id_table[] = {
-	{ .name	= "rpmsg-i2c-channel" },
-	{ },
-};
-
-static struct rpmsg_driver i2c_rpmsg_driver = {
-	.drv.name	= "i2c-rpmsg",
-	.drv.owner	= THIS_MODULE,
-	.id_table	= i2c_rpmsg_id_table,
-	.probe		= i2c_rpmsg_probe,
-	.remove		= i2c_rpmsg_remove,
-	.callback	= i2c_rpmsg_cb,
-};
-
 
 static int i2c_rpbus_xfer(struct i2c_adapter *adapter,
 			  struct i2c_msg *msgs, int num)
@@ -332,6 +386,7 @@ static int i2c_rpbus_xfer(struct i2c_adapter *adapter,
 	struct i2c_msg *pmsg;
 	int i, ret;
 	bool is_last = false;
+	bool wr_is_last;
 
 	mutex_lock(&i2c_rpmsg.lock);
 
@@ -345,7 +400,39 @@ static int i2c_rpbus_xfer(struct i2c_adapter *adapter,
 		i2c_rpmsg.bus_id = rdata->adapter.nr;
 		i2c_rpmsg.addr = pmsg->addr;
 
-		if (pmsg->flags & I2C_M_RD) {
+		/*
+		 * Detect combined write+read pattern:
+		 *   - Current msg[i] is a write (no I2C_M_RD flag)
+		 *   - Next msg[i+1] exists and is a read (I2C_M_RD set)
+		 *   - Both msgs target the same slave address
+		 *
+		 * When detected, merge msg[i] and msg[i+1] into a single
+		 * WRITE_READ RPMSG command so the MCU can perform an atomic
+		 * combined I2C transfer (write sub-addr + repeated-START + read).
+		 */
+		if (i2c_rpmsg.devtype_data->support_write_read_command &&
+		    !(pmsg->flags & I2C_M_RD) &&
+		    (i + 1 < num) &&
+		    (msgs[i + 1].flags & I2C_M_RD) &&
+		    pmsg->addr == msgs[i + 1].addr) {
+			wr_is_last = (i + 1 >= num - 1);
+			ret = i2c_rpmsg_write_read(pmsg, &msgs[i + 1],
+						   &i2c_rpmsg, rdata->adapter.nr, wr_is_last);
+			if (ret < 0) {
+				mutex_unlock(&i2c_rpmsg.lock);
+				return ret;
+			}
+
+			/*
+			 * Update msg[1].len with actual bytes read, consistent with
+			 * how i2c_rpmsg_read() updates pmsg->len. In practice this
+			 * is a no-op since ret == rmsg->len on success, but it keeps
+			 * the return semantics uniform across all transfer paths.
+			 */
+			msgs[i + 1].len = ret;
+			i++; /* skip msg[i+1], already handled */
+
+		} else if (pmsg->flags & I2C_M_RD) {
 			ret = i2c_rpmsg_read(pmsg, &i2c_rpmsg,
 						rdata->adapter.nr, is_last);
 			if (ret < 0) {
@@ -434,23 +521,23 @@ static int i2c_rpbus_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int i2c_rpbus_remove(struct platform_device *pdev)
+static void i2c_rpbus_remove(struct platform_device *pdev)
 {
 	struct imx_rpmsg_i2c_data *rdata = platform_get_drvdata(pdev);
 
 	i2c_del_adapter(&rdata->adapter);
-
-	return 0;
 }
 
 static struct i2c_rpmsg_devtype_data i2c_rpmsg_devtype_data = {
 	.max_buf_size = 16,
 	.dynamic_buffer_support = false,
+	.support_write_read_command = false,
 };
 
 static struct i2c_rpmsg_devtype_data i2c_rpmsg_v2_devtype_data = {
 	.max_buf_size = I2C_RPMSG_MAX_BUF_SIZE,
 	.dynamic_buffer_support = true,
+	.support_write_read_command = true,
 };
 
 static const struct of_device_id imx_rpmsg_i2c_dt_ids[] = {
@@ -469,15 +556,79 @@ static struct platform_driver imx_rpmsg_i2c_driver = {
 	.remove		= i2c_rpbus_remove
 };
 
-static int __init imx_rpmsg_i2c_driver_init(void)
+static void i2c_rpmsg_work(struct work_struct *work)
+{
+	platform_driver_register(&imx_rpmsg_i2c_driver);
+};
+
+static int i2c_rpmsg_probe(struct rpmsg_device *rpdev)
 {
 	int ret = 0;
 
-	ret = register_rpmsg_driver(&i2c_rpmsg_driver);
-	if (ret < 0)
-		return ret;
+	if (!rpdev) {
+		dev_err(&rpdev->dev, "%s failed, rpdev=NULL\n", __func__);
+		return -EINVAL;
+	}
 
-	return platform_driver_register(&(imx_rpmsg_i2c_driver));
+	i2c_rpmsg.rpdev = rpdev;
+
+	mutex_init(&i2c_rpmsg.lock);
+	init_completion(&i2c_rpmsg.cmd_complete);
+
+	dev_info(&rpdev->dev, "new channel: 0x%x -> 0x%x!\n",
+		 rpdev->src, rpdev->dst);
+
+	i2c_rpmsg.msg = devm_kzalloc(&rpdev->dev,
+				     sizeof(struct i2c_rpmsg_msg),
+				     GFP_KERNEL);
+	if (!i2c_rpmsg.msg)
+		return -ENOMEM;
+
+	i2c_rpmsg.wq = create_singlethread_workqueue("rpmsg-i2c");
+	if (!i2c_rpmsg.wq) {
+		dev_err(&rpdev->dev, "workqueue create failed\n");
+		return -ENOMEM;
+	}
+	INIT_WORK(&i2c_rpmsg.work, i2c_rpmsg_work);
+	queue_work(i2c_rpmsg.wq, &i2c_rpmsg.work);
+
+	return ret;
+}
+
+static void i2c_rpmsg_remove(struct rpmsg_device *rpdev)
+{
+	i2c_rpmsg.rpdev = NULL;
+
+	cancel_work_sync(&i2c_rpmsg.work);
+	flush_workqueue(i2c_rpmsg.wq);
+	if (i2c_rpmsg.wq)
+		destroy_workqueue(i2c_rpmsg.wq);
+
+	platform_driver_unregister(&imx_rpmsg_i2c_driver);
+	dev_info(&rpdev->dev, "i2c rpmsg driver is removed\n");
+}
+
+static struct rpmsg_device_id i2c_rpmsg_id_table[] = {
+	{ .name	= "rpmsg-i2c-channel" },
+	{ },
+};
+
+static struct rpmsg_driver i2c_rpmsg_driver = {
+	.drv.name	= "i2c-rpmsg",
+	.drv.owner	= THIS_MODULE,
+	.id_table	= i2c_rpmsg_id_table,
+	.probe		= i2c_rpmsg_probe,
+	.remove		= i2c_rpmsg_remove,
+	.callback	= i2c_rpmsg_cb,
+};
+
+static int __init imx_rpmsg_i2c_driver_init(void)
+{
+	int ret;
+
+	ret = register_rpmsg_driver(&i2c_rpmsg_driver);
+
+	return ret;
 }
 subsys_initcall(imx_rpmsg_i2c_driver_init);
 

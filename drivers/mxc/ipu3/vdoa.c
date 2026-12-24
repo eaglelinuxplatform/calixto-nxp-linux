@@ -350,8 +350,8 @@ void vdoa_get_handle(vdoa_handle_t *handle)
 
 	CHECK_NULL_PTR(handle);
 	*handle = (vdoa_handle_t *)NULL;
-	CHECK_STATE(VDOA_INIT, return);
 	mutex_lock(&vdoa_lock);
+	CHECK_STATE(VDOA_INIT, mutex_unlock(&vdoa_lock); return);
 	clk_prepare_enable(vdoa->vdoa_clk);
 	vdoa->state = VDOA_GET;
 	vdoa->field = VDOA_NULL;
@@ -491,15 +491,13 @@ static int vdoa_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int vdoa_remove(struct platform_device *pdev)
+static void vdoa_remove(struct platform_device *pdev)
 {
 	struct vdoa_info *vdoa = dev_get_drvdata(&pdev->dev);
 
 	gen_pool_free(vdoa->iram_pool, vdoa->iram_base, iram_size);
 	kfree(vdoa);
 	dev_set_drvdata(&pdev->dev, NULL);
-
-	return 0;
 }
 
 static struct platform_driver vdoa_driver = {

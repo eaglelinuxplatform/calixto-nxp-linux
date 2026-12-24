@@ -53,7 +53,11 @@
 	};
 };
 
-&i2c_rpbus_5 {
+&i2cvmux {
+	i2c-parent = <&i2c_rpbus_5>;
+};
+
+pcam_i2c: &i2c_rpbus_5 {
 	#address-cells = <1>;
 	#size-cells = <0>;
 	status = "okay";
@@ -65,25 +69,10 @@
 		#gpio-cells = <2>;
 	};
 
-	wm8960: wm8960@1a {
-		compatible = "wlf,wm8960";
-		reg = <0x1a>;
-		clocks = <&mclkout0_lpcg 0>;
-		clock-names = "mclk";
-		wlf,shared-lrclk;
-		wlf,hp-cfg = <2 2 3>;
-		wlf,gpio-cfg = <1 3>;
-		assigned-clocks = <&clk IMX_SC_R_AUDIO_PLL_0 IMX_SC_PM_CLK_PLL>,
-				<&clk IMX_SC_R_AUDIO_PLL_0 IMX_SC_PM_CLK_SLV_BUS>,
-				<&clk IMX_SC_R_AUDIO_PLL_0 IMX_SC_PM_CLK_MST_BUS>,
-				<&mclkout0_lpcg 0>;
-		assigned-clock-rates = <786432000>, <49152000>, <12288000>, <12288000>;
-	};
-
 	cs42888: cs42888@48 {
 		compatible = "cirrus,cs42888";
 		reg = <0x48>;
-		clocks = <&mclkout0_lpcg 0>;
+		clocks = <&mclkout0_lpcg IMX_LPCG_CLK_0>;
 		clock-names = "mclk";
 		VA-supply = <&reg_audio>;
 		VD-supply = <&reg_audio>;
@@ -93,36 +82,9 @@
 		assigned-clocks = <&clk IMX_SC_R_AUDIO_PLL_0 IMX_SC_PM_CLK_PLL>,
 				<&clk IMX_SC_R_AUDIO_PLL_0 IMX_SC_PM_CLK_SLV_BUS>,
 				<&clk IMX_SC_R_AUDIO_PLL_0 IMX_SC_PM_CLK_MST_BUS>,
-				<&mclkout0_lpcg 0>;
+				<&mclkout0_lpcg IMX_LPCG_CLK_0>;
 		assigned-clock-rates = <786432000>, <49152000>, <12288000>, <12288000>;
 		fsl,txs-rxm;
-	};
-
-	ov5640: ov5640@3c {
-		compatible = "ovti,ov5640";
-		reg = <0x3c>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&pinctrl_parallel_csi>;
-		clocks = <&pi0_misc_lpcg 0>;
-		assigned-clocks = <&pi0_misc_lpcg 0>;
-		assigned-clock-rates = <24000000>;
-		clock-names = "xclk";
-		powerdown-gpios = <&lsio_gpio3 2 GPIO_ACTIVE_HIGH>;
-		reset-gpios = <&lsio_gpio3 3 GPIO_ACTIVE_LOW>;
-		csi_id = <0>;
-		mclk = <24000000>;
-		mclk_source = <0>;
-		status = "okay";
-		port {
-			ov5640_ep: endpoint {
-				remote-endpoint = <&parallel_csi_ep>;
-				bus-type = <5>; /* V4L2_FWNODE_BUS_TYPE_PARALLEL */
-				bus-width = <8>;
-				vsync-active = <0>;
-				hsync-active = <1>;
-				pclk-sample = <1>;
-			};
-		};
 	};
 };
 
@@ -161,6 +123,22 @@
 		reg = <0x60>;
 		interrupt-open-drain;
 	};
+
+	/* WCPU boards SCH-54536 */
+	ms5611@77 {
+		compatible = "meas,ms5611";
+		reg = <0x77>;
+	};
+
+	icm20602@68 {
+		compatible = "invensense,icm20602";
+		reg = <0x68>;
+	};
+
+	iam20380@69 {
+		compatible = "invensense,iam20380";
+		reg = <0x69>;
+	};
 };
 
 &i2c_rpbus_15 {
@@ -190,6 +168,12 @@
 		rext = <499>;
 		interrupt-parent = <&lsio_gpio1>;
 		interrupts = <2 2>;
+	};
+
+	/* WCPU boards SCH-54536 */
+	vcnl4035@60 {
+		compatible = "vishay,vcnl4035";
+		reg = <0x60>;
 	};
 };
 

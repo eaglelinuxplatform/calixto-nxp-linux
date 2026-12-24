@@ -28,7 +28,7 @@ static void ls1028a_phy_reset(u8 reset)
 	iowrite32(reset, scfg_base + 0x230);
 }
 
-int ls1028a_clocks_init(struct imx_mhdp_device *imx_mhdp)
+static int ls1028a_clocks_init(struct imx_mhdp_device *imx_mhdp)
 {
 	struct device *dev = imx_mhdp->mhdp.dev;
 	struct imx_hdp_clks *clks = &imx_mhdp->clks;
@@ -92,6 +92,19 @@ int cdns_mhdp_power_on_ls1028a(struct cdns_mhdp_device *mhdp)
 	ls1028a_pixel_clk_set_rate(imx_mhdp, 148500000);
 
 	ls1028a_phy_reset(1);
+
+	return 0;
+}
+
+int cdns_mhdp_power_off_ls1028a(struct cdns_mhdp_device *mhdp)
+{
+	struct imx_mhdp_device *imx_mhdp = container_of
+				(mhdp, struct imx_mhdp_device, mhdp);
+
+	ls1028a_phy_reset(0);
+
+	/* disable pixel clock */
+	ls1028a_pixel_clk_disable(imx_mhdp);
 
 	return 0;
 }

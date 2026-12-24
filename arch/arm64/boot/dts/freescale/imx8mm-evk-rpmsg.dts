@@ -59,7 +59,6 @@
 	rpmsg_audio: rpmsg_audio {
 		compatible = "fsl,imx8mm-rpmsg-audio";
 		model = "ak4497-audio";
-		fsl,platform = "rpmsg-audio-channel";
 		fsl,enable-lpa;
 		fsl,rpmsg-out;
 		assigned-clocks = <&clk IMX8MM_CLK_SAI1>;
@@ -71,7 +70,9 @@
 			 <&clk IMX8MM_AUDIO_PLL1_OUT>,
 			 <&clk IMX8MM_AUDIO_PLL2_OUT>;
 		clock-names = "ipg", "mclk", "dma", "pll8k", "pll11k";
-		status = "okay";
+		audio-codec = <&ak4497>;
+		ignore-suspend-widgets =
+			"AK4497 AOUT", "Playback";
 	};
 
 	imx8mm-cm4 {
@@ -82,7 +83,8 @@
 		mboxes = <&mu 0 1
 			  &mu 1 1
 			  &mu 3 1>;
-		memory-region = <&vdevbuffer>, <&vdev0vring0>, <&vdev0vring1>, <&rsc_table>;
+		memory-region = <&vdevbuffer>, <&vdev0vring0>, <&vdev0vring1>, <&rsc_table>,
+				<&m4_reserved>;
 		syscon = <&src>;
 		fsl,startup-delay-ms = <500>;
 	};
@@ -102,12 +104,8 @@
 
 /*
  * ATTENTION: M4 may use IPs like below
- * ECSPI0/ECSPI2, GPIO1/GPIO5, GPT1, I2C3, I2S3, WDOG1, UART4, PWM3, SDMA1
+ * ECSPI0/ECSPI2, GPIO1/GPIO5, GPT1, I2S3, WDOG1, UART4, PWM3, SDMA1
  */
-
-&i2c3 {
-	status = "disabled";
-};
 
 &uart4 {
 	status = "disabled";

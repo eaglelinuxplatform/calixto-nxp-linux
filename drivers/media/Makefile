@@ -22,8 +22,11 @@ obj-$(CONFIG_DVB_CORE) += dvb-core/
 
 # There are both core and drivers at RC subtree - merge before drivers
 obj-y += rc/
+obj-$(CONFIG_MEDIA_VIRTIO) += virtio/
 
 obj-$(CONFIG_CEC_CORE) += cec/
+
+obj-$(CONFIG_VIRTIO_VIDEO)  += virtio-video/
 
 #
 # Finally, merge the drivers that require the core

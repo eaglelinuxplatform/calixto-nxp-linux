@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Copyright 2021 NXP
+ * Copyright 2021-2024 NXP
+
+ * Portions of the code are derived from below files:
+	* drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
+	* drivers/net/ethernet/stmicro/stmmac/stmmac_platform.c
  */
 
 #include <linux/kernel.h>
+#include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/uio_driver.h>
 #include <linux/pm_runtime.h>
@@ -17,12 +22,23 @@
 #include <linux/of_mdio.h>
 #include "fec.h"
 #include <linux/pinctrl/consumer.h>
+#include <linux/stmmac.h>
+#include <linux/phylink.h>
+#include <linux/mdio.h>
+
+#include "../stmicro/stmmac/stmmac_platform.h"
+#include "../stmicro/stmmac/stmmac.h"
+#include "../stmicro/stmmac/stmmac_fpe.h"
+#include <dt-bindings/firmware/imx/rsrc.h>
+#include <linux/firmware/imx/sci.h>
 
 struct fec_dev *fec_dev;
 static const char fec_uio_version[] = "FEC UIO driver v1.0";
 dma_addr_t bd_dma;
 int bd_size;
 struct bufdesc *cbd_base;
+resource_size_t size;
+static int pause = PAUSE_TIME;
 
 #define NAME_LENGTH		30
 #define DRIVER_NAME		"fec-uio"
@@ -46,6 +62,19 @@ struct bufdesc *cbd_base;
 #define FEC_MMFR_TA             (2 << 16)
 #define FEC_MMFR_DATA(v)        ((v) & 0xffff)
 
+#define MTL_MAX_RX_QUEUES       8
+#define MTL_MAX_TX_QUEUES       8
+static int phyaddr = -1;
+module_param(phyaddr, int, 0444);
+MODULE_PARM_DESC(phyaddr, "Physical device address");
+
+/* PCS defines */
+#define STMMAC_PCS_RGMII        (1 << 0)
+#define STMMAC_PCS_SGMII        (1 << 1)
+#define STMMAC_PCS_TBI          (1 << 2)
+#define STMMAC_PCS_RTBI         (1 << 3)
+
+#define	FLOW_OFF	0
 static const char uio_device_name[] = "imx-fec-uio";
 static int mii_cnt;
 struct fec_uio_info {
@@ -84,6 +113,7 @@ MODULE_DEVICE_TABLE(platform, fec_enet_uio_devtype);
 
 static const struct of_device_id fec_enet_uio_ids[] = {
 	{ .compatible = "fsl,imx8mm-fec-uio", .data = &fec_enet_uio_devtype },
+	{ .compatible = "fsl,imx-enet-qos", .data = &fec_enet_uio_devtype },
 	{ /* sentinel */ },
 };
 MODULE_DEVICE_TABLE(of, fec_enet_uio_ids);
@@ -91,6 +121,567 @@ MODULE_DEVICE_TABLE(of, fec_enet_uio_ids);
 static unsigned char macaddr[ETH_ALEN];
 module_param_array(macaddr, byte, NULL, 0);
 MODULE_PARM_DESC(macaddr, "FEC Ethernet MAC address");
+
+struct imx_dwmac_ops {
+	u32 addr_width;
+	bool mac_rgmii_txclk_auto_adj;
+
+	int (*fix_soc_reset)(struct stmmac_priv *priv, void __iomem *ioaddr);
+	int (*set_intf_mode)(struct plat_stmmacenet_data *plat_dat);
+};
+
+struct imx_priv_data {
+	struct device *dev;
+	struct clk *clk_tx;
+	struct clk *clk_mem;
+	struct regmap *intf_regmap;
+	u32 intf_reg_off;
+	bool rmii_refclk_ext;
+	void __iomem *base_addr;
+
+	const struct imx_dwmac_ops *ops;
+	struct plat_stmmacenet_data *plat_dat;
+};
+
+static int imx_dwmac_clks_config(void *priv, bool enabled)
+{
+	struct imx_priv_data *dwmac = priv;
+	int ret = 0;
+
+	if (enabled) {
+		ret = clk_prepare_enable(dwmac->clk_mem);
+		if (ret) {
+			dev_err(dwmac->dev, "mem clock enable failed\n");
+			return ret;
+		}
+
+		ret = clk_prepare_enable(dwmac->clk_tx);
+		if (ret) {
+			dev_err(dwmac->dev, "tx clock enable failed\n");
+			clk_disable_unprepare(dwmac->clk_mem);
+			return ret;
+		}
+	} else {
+		clk_disable_unprepare(dwmac->clk_tx);
+		clk_disable_unprepare(dwmac->clk_mem);
+	}
+
+	return ret;
+}
+
+static int imx_dwmac_init(struct platform_device *pdev, void *priv)
+{
+	struct plat_stmmacenet_data *plat_dat;
+	struct imx_priv_data *dwmac = priv;
+	int ret;
+
+	plat_dat = dwmac->plat_dat;
+
+	if (dwmac->ops->set_intf_mode) {
+		ret = dwmac->ops->set_intf_mode(plat_dat);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static void imx_dwmac_fix_speed(void *priv, int speed, unsigned int mode)
+{
+	struct plat_stmmacenet_data *plat_dat;
+	struct imx_priv_data *dwmac = priv;
+	unsigned long rate;
+	int err;
+
+	plat_dat = dwmac->plat_dat;
+
+	if (dwmac->ops->mac_rgmii_txclk_auto_adj ||
+			(plat_dat->phy_interface == PHY_INTERFACE_MODE_RMII) ||
+			(plat_dat->phy_interface == PHY_INTERFACE_MODE_MII))
+		return;
+
+	switch (speed) {
+	case SPEED_1000:
+		rate = 125000000;
+		break;
+	case SPEED_100:
+		rate = 25000000;
+		break;
+	case SPEED_10:
+		rate = 2500000;
+		break;
+	default:
+		dev_err(dwmac->dev, "invalid speed %u\n", speed);
+		return;
+	}
+
+	err = clk_set_rate(dwmac->clk_tx, rate);
+	if (err < 0)
+		dev_err(dwmac->dev, "failed to set tx rate %lu\n", rate);
+}
+
+static int
+imx_dwmac_parse_dt(struct imx_priv_data *dwmac, struct device *dev)
+{
+	struct device_node *np = dev->of_node;
+	int err = 0;
+
+	if (of_get_property(np, "snps,rmii_refclk_ext", NULL))
+		dwmac->rmii_refclk_ext = true;
+
+	dwmac->clk_tx = devm_clk_get(dev, "tx");
+	if (IS_ERR(dwmac->clk_tx)) {
+		dev_err(dev, "failed to get tx clock\n");
+		return PTR_ERR(dwmac->clk_tx);
+	}
+
+	dwmac->clk_mem = NULL;
+
+	if (of_machine_is_compatible("fsl,imx8dxl") ||
+			of_machine_is_compatible("fsl,imx93")) {
+		dwmac->clk_mem = devm_clk_get(dev, "mem");
+		if (IS_ERR(dwmac->clk_mem)) {
+			dev_err(dev, "failed to get mem clock\n");
+			return PTR_ERR(dwmac->clk_mem);
+		}
+	}
+
+	if (of_machine_is_compatible("fsl,imx8mp") ||
+			of_machine_is_compatible("fsl,imx93")) {
+
+		err = of_property_read_u32_index(np, "intf_mode", 1, &dwmac->intf_reg_off);
+		if (err) {
+			dev_err(dev, "Can't get intf mode reg offset (%d)\n", err);
+			return err;
+		}
+	}
+
+	return err;
+}
+
+static void stmmac_mac_link_down(struct phylink_config *config,
+		unsigned int mode, phy_interface_t interface)
+{
+	struct stmmac_priv *priv = netdev_priv(to_net_dev(config->dev));
+
+	stmmac_mac_set(priv, priv->ioaddr, false);
+	if (priv->dma_cap.eee)
+		stmmac_set_eee_pls(priv, priv->hw, false);
+
+	if (stmmac_fpe_supported(priv))
+		ethtool_mmsv_link_state_handle(&priv->fpe_cfg.mmsv, false);
+}
+
+static void stmmac_mac_flow_ctrl(struct stmmac_priv *priv, u32 duplex,
+					unsigned int flow_ctrl)
+{
+	u32 tx_cnt = priv->plat->tx_queues_to_use;
+
+	stmmac_flow_ctrl(priv, priv->hw, duplex, flow_ctrl, priv->pause_time,
+				tx_cnt);
+}
+
+static void stmmac_mac_link_up(struct phylink_config *config,
+		struct phy_device *phy,
+		unsigned int mode, phy_interface_t interface,
+		int speed, int duplex,
+		bool tx_pause, bool rx_pause)
+{
+	struct stmmac_priv *priv = netdev_priv(to_net_dev(config->dev));
+	unsigned int flow_ctrl = FLOW_OFF;
+	u32 old_ctrl, ctrl;
+
+	old_ctrl = readl(priv->ioaddr + MAC_CTRL_REG);
+	ctrl = old_ctrl & ~priv->hw->link.speed_mask;
+
+	if (interface == PHY_INTERFACE_MODE_USXGMII) {
+		switch (speed) {
+		case SPEED_10000:
+			ctrl |= priv->hw->link.xgmii.speed10000;
+			break;
+		case SPEED_5000:
+			ctrl |= priv->hw->link.xgmii.speed5000;
+			break;
+		case SPEED_2500:
+			ctrl |= priv->hw->link.xgmii.speed2500;
+			break;
+		default:
+			return;
+		}
+	} else if (interface == PHY_INTERFACE_MODE_XLGMII) {
+		switch (speed) {
+		case SPEED_100000:
+			ctrl |= priv->hw->link.xlgmii.speed100000;
+			break;
+		case SPEED_50000:
+			ctrl |= priv->hw->link.xlgmii.speed50000;
+			break;
+		case SPEED_40000:
+			ctrl |= priv->hw->link.xlgmii.speed40000;
+			break;
+		case SPEED_25000:
+			ctrl |= priv->hw->link.xlgmii.speed25000;
+			break;
+		case SPEED_10000:
+			ctrl |= priv->hw->link.xgmii.speed10000;
+			break;
+		case SPEED_2500:
+			ctrl |= priv->hw->link.speed2500;
+			break;
+		case SPEED_1000:
+			ctrl |= priv->hw->link.speed1000;
+			break;
+		default:
+			return;
+		}
+	} else {
+		switch (speed) {
+		case SPEED_2500:
+			ctrl |= priv->hw->link.speed2500;
+			break;
+		case SPEED_1000:
+			ctrl |= priv->hw->link.speed1000;
+			break;
+		case SPEED_100:
+			ctrl |= priv->hw->link.speed100;
+			break;
+		case SPEED_10:
+			ctrl |= priv->hw->link.speed10;
+			break;
+		default:
+			return;
+		}
+	}
+
+	if (priv->plat->fix_mac_speed)
+		priv->plat->fix_mac_speed(priv->plat->bsp_priv, speed, mode);
+
+	if (!duplex)
+		ctrl &= ~priv->hw->link.duplex;
+	else
+		ctrl |= priv->hw->link.duplex;
+
+	stmmac_mac_flow_ctrl(priv, duplex, flow_ctrl);
+
+	if (ctrl != old_ctrl)
+		writel(ctrl, priv->ioaddr + MAC_CTRL_REG);
+
+	stmmac_mac_set(priv, priv->ioaddr, true);
+	if (priv->dma_cap.eee)
+		stmmac_set_eee_pls(priv, priv->hw, true);
+	if (stmmac_fpe_supported(priv))
+		ethtool_mmsv_link_state_handle(&priv->fpe_cfg.mmsv, false);
+}
+
+static struct phylink_pcs *stmmac_mac_select_pcs(struct phylink_config *config,
+		phy_interface_t interface)
+{
+	struct stmmac_priv *priv = netdev_priv(to_net_dev(config->dev));
+
+	if (!priv->hw->xpcs)
+		return NULL;
+
+	return NULL;
+}
+
+static const struct phylink_mac_ops stmmac_phylink_mac_ops = {
+	.mac_select_pcs = stmmac_mac_select_pcs,
+	.mac_link_down = stmmac_mac_link_down,
+	.mac_link_up = stmmac_mac_link_up,
+};
+
+static int stmmac_phy_setup(struct stmmac_priv *priv)
+{
+	struct stmmac_mdio_bus_data *mdio_bus_data = priv->plat->mdio_bus_data;
+	int max_speed = priv->plat->max_speed;
+	int mode = priv->plat->phy_interface;
+	struct fwnode_handle *fwnode;
+	struct phylink *phylink;
+	struct phylink_pcs *pcs;
+
+	priv->phylink_config.dev = &priv->dev->dev;
+	priv->phylink_config.type = PHYLINK_NETDEV;
+	if (priv->plat->mdio_bus_data)
+		priv->phylink_config.default_an_inband=
+			mdio_bus_data->default_an_inband;
+
+	/* Set the platform/firmware specified interface mode */
+	__set_bit(mode, priv->phylink_config.supported_interfaces);
+
+	/* If we have an xpcs, it defines which PHY interfaces are supported. */
+	if (priv->hw->xpcs)
+		pcs = xpcs_to_phylink_pcs(priv->hw->xpcs);
+	else
+		pcs = priv->hw->phylink_pcs;
+	if (pcs)
+		phy_interface_or(priv->phylink_config.supported_interfaces,
+			priv->phylink_config.supported_interfaces,
+			pcs->supported_interfaces);
+
+	priv->phylink_config.mac_capabilities = MAC_ASYM_PAUSE | MAC_SYM_PAUSE |
+		MAC_10 | MAC_100;
+
+	if (!max_speed || max_speed >= 1000)
+		priv->phylink_config.mac_capabilities |= MAC_1000;
+
+	priv->phylink_config.mac_managed_pm = true;
+
+	fwnode = priv->plat->port_node;
+	if (!fwnode)
+		fwnode = dev_fwnode(priv->device);
+
+	phylink = phylink_create(&priv->phylink_config, fwnode,
+			mode, &stmmac_phylink_mac_ops);
+	if (IS_ERR(phylink))
+		return PTR_ERR(phylink);
+
+	priv->phylink = phylink;
+	return 0;
+}
+
+static int stmmac_init_phy(struct net_device *dev)
+{
+	struct stmmac_priv *priv = netdev_priv(dev);
+	struct fwnode_handle *phy_fwnode;
+	struct fwnode_handle *fwnode;
+	int ret = 0;
+
+	if (!phylink_expects_phy(priv->phylink))
+		return 0;
+
+	fwnode = priv->plat->port_node;
+	if (!fwnode)
+		fwnode = dev_fwnode(priv->device);
+
+	if (fwnode)
+		phy_fwnode = fwnode_get_phy_node(fwnode);
+	else
+		phy_fwnode = NULL;
+
+	/* Some DT bindings do not set-up the PHY handle. Let's try to
+	 * manually parse it
+	 */
+	if (!phy_fwnode || IS_ERR(phy_fwnode)) {
+		int addr = priv->plat->phy_addr;
+		struct phy_device *phydev;
+
+		if (addr < 0) {
+			netdev_err(priv->dev, "no phy found\n");
+			return -ENODEV;
+		}
+
+		phydev = mdiobus_get_phy(priv->mii, addr);
+		if (!phydev) {
+			netdev_err(priv->dev, "no phy at addr %d\n", addr);
+			return -ENODEV;
+		}
+
+		ret = phylink_connect_phy(priv->phylink, phydev);
+	} else {
+		fwnode_handle_put(phy_fwnode);
+		ret = phylink_fwnode_phy_connect(priv->phylink, fwnode, 0);
+	}
+
+	return ret;
+}
+
+static void stmmac_check_pcs_mode(struct stmmac_priv *priv)
+{
+	int interface = priv->plat->phy_interface;
+
+	if (priv->dma_cap.pcs) {
+		if ((interface == PHY_INTERFACE_MODE_RGMII) ||
+				(interface == PHY_INTERFACE_MODE_RGMII_ID) ||
+				(interface == PHY_INTERFACE_MODE_RGMII_RXID) ||
+				(interface == PHY_INTERFACE_MODE_RGMII_TXID)) {
+			dev_info(priv->device, "PCS RGMII support enabled\n");
+			priv->hw->pcs = STMMAC_PCS_RGMII;
+		} else if (interface == PHY_INTERFACE_MODE_SGMII) {
+			dev_info(priv->device, "PCS SGMII support enabled\n");
+			priv->hw->pcs = STMMAC_PCS_SGMII;
+		}
+	}
+}
+
+static int stmmac_hw_init(struct stmmac_priv *priv)
+{
+	int ret;
+
+	/* Initialize HW Interface */
+	ret = stmmac_hwif_init(priv);
+	if (ret)
+		return ret;
+
+	return 0;
+}
+
+static int stmmac_qos_dvr_probe(struct device *device,
+		struct plat_stmmacenet_data *plat_dat,
+		struct stmmac_resources *res)
+{
+	struct net_device *ndev = NULL;
+	struct stmmac_priv *priv;
+	int ret = 0;
+
+	ndev = devm_alloc_etherdev_mqs(device, sizeof(struct stmmac_priv),
+			MTL_MAX_TX_QUEUES, MTL_MAX_RX_QUEUES);
+	if (!ndev)
+		return -ENOMEM;
+
+	SET_NETDEV_DEV(ndev, device);
+
+	priv = netdev_priv(ndev);
+	priv->device = device;
+	priv->dev = ndev;
+	priv->pause_time = pause;
+	priv->plat = plat_dat;
+	priv->ioaddr = res->addr;
+	priv->dev->base_addr = (unsigned long)res->addr;
+	priv->plat->dma_cfg->multi_msi_en = (priv->plat->flags & STMMAC_FLAG_MULTI_MSI_EN);
+
+	dev_set_drvdata(device, priv->dev);
+
+	if ((phyaddr >= 0) && (phyaddr <= 31))
+		priv->plat->phy_addr = phyaddr;
+
+	if (priv->plat->stmmac_rst) {
+		ret = reset_control_assert(priv->plat->stmmac_rst);
+		reset_control_deassert(priv->plat->stmmac_rst);
+
+		if (ret == -ENOTSUPP)
+			reset_control_reset(priv->plat->stmmac_rst);
+	}
+
+	ret = reset_control_deassert(priv->plat->stmmac_ahb_rst);
+	if (ret == -ENOTSUPP)
+		dev_err(priv->device, "unable to bring out of ahb reset: %pe\n",
+				ERR_PTR(ret));
+
+	/* Init MAC and get the capabilities */
+	ret = stmmac_hw_init(priv);
+	if (ret)
+		return -1;
+
+	mutex_init(&priv->lock);
+
+	/* Verify if RGMII/SGMII is supported */
+	stmmac_check_pcs_mode(priv);
+
+	pm_runtime_get_noresume(device);
+	pm_runtime_set_active(device);
+	pm_runtime_enable(device);
+
+
+	if (priv->hw->pcs != STMMAC_PCS_TBI &&
+			priv->hw->pcs != STMMAC_PCS_RTBI) {
+		/* MDIO bus Registration */
+		ret = stmmac_mdio_register(ndev);
+		if (ret < 0) {
+			dev_err(priv->device,
+					"%s: MDIO bus (id: %d) registration failed",
+					__func__, priv->plat->bus_id);
+			return -1;
+		}
+	}
+
+	ret = stmmac_phy_setup(priv);
+	if (ret) {
+		netdev_err(ndev, "failed to setup phy (%d)\n", ret);
+		goto error_phy_setup;
+	}
+
+	if (priv->hw->pcs != STMMAC_PCS_TBI &&
+			priv->hw->pcs != STMMAC_PCS_RTBI) {
+		ret = stmmac_init_phy(ndev);
+		if (ret) {
+			netdev_err(priv->dev,
+					"%s: Cannot attach to PHY (error: %d)\n",
+					__func__, ret);
+			return -1;
+		}
+	}
+
+	/* Let pm_runtime_put() disable the clocks.
+	 * If CONFIG_PM is not enabled, the clocks will stay powered.
+	 */
+	pm_runtime_put(device);
+
+	return ret;
+
+error_phy_setup:
+	if (priv->hw->pcs != STMMAC_PCS_TBI &&
+			priv->hw->pcs != STMMAC_PCS_RTBI)
+		stmmac_mdio_unregister(ndev);
+	return ret;
+}
+
+static int enet_qos_probe(struct platform_device *pdev)
+{
+	struct plat_stmmacenet_data *plat_dat;
+	struct stmmac_resources stmmac_res;
+	struct imx_priv_data *dwmac;
+	const struct imx_dwmac_ops *data;
+	int ret;
+
+	ret = stmmac_get_platform_resources(pdev, &stmmac_res);
+	if (ret)
+		return ret;
+
+	dwmac = devm_kzalloc(&pdev->dev, sizeof(*dwmac), GFP_KERNEL);
+	if (!dwmac)
+		return -ENOMEM;
+
+	plat_dat = devm_stmmac_probe_config_dt(pdev, stmmac_res.mac);
+	if (IS_ERR(plat_dat))
+		return PTR_ERR(plat_dat);
+
+	data = of_device_get_match_data(&pdev->dev);
+	if (!data) {
+		dev_err(&pdev->dev, "failed to get match data\n");
+		ret = -EINVAL;
+		goto err_parse_dt;
+	}
+
+	dwmac->ops = data;
+	dwmac->dev = &pdev->dev;
+
+	ret = imx_dwmac_parse_dt(dwmac, &pdev->dev);
+	if (ret) {
+		dev_err(&pdev->dev, "failed to parse OF data\n");
+		goto err_parse_dt;
+	}
+
+	plat_dat->host_dma_width = dwmac->ops->addr_width;
+	plat_dat->init = imx_dwmac_init;
+	plat_dat->clks_config = imx_dwmac_clks_config;
+	plat_dat->fix_mac_speed = imx_dwmac_fix_speed;
+	plat_dat->bsp_priv = dwmac;
+	dwmac->plat_dat = plat_dat;
+	dwmac->base_addr = stmmac_res.addr;
+
+	ret = imx_dwmac_clks_config(dwmac, true);
+	if (ret)
+		goto err_clks_config;
+
+	ret = imx_dwmac_init(pdev, dwmac);
+	if (ret)
+		goto err_dwmac_init;
+
+	dwmac->plat_dat->fix_soc_reset = dwmac->ops->fix_soc_reset;
+
+	ret = stmmac_qos_dvr_probe(&pdev->dev, plat_dat, &stmmac_res);
+	if (ret)
+		return ret;
+
+	return 0;
+
+err_dwmac_init:
+	imx_dwmac_clks_config(dwmac, false);
+err_clks_config:
+err_parse_dt:
+	return ret;
+}
+
 
 #ifdef CONFIG_OF
 static int fec_enet_uio_reset_phy(struct platform_device *pdev)
@@ -122,8 +713,8 @@ static int fec_enet_uio_reset_phy(struct platform_device *pdev)
 	active_high = of_property_read_bool(np, "phy-reset-active-high");
 
 	err = devm_gpio_request_one(&pdev->dev, phy_reset,
-				    active_high ? GPIOF_OUT_INIT_HIGH : GPIOF_OUT_INIT_LOW,
-				    "phy-reset");
+			active_high ? GPIOF_OUT_INIT_HIGH : GPIOF_OUT_INIT_LOW,
+			"phy-reset");
 	if (err) {
 		dev_err(&pdev->dev, "failed to get phy-reset-gpios: %d\n", err);
 		return err;
@@ -142,7 +733,7 @@ static int fec_enet_uio_reset_phy(struct platform_device *pdev)
 		msleep(phy_post_delay);
 	else
 		usleep_range(phy_post_delay * 1000,
-			     phy_post_delay * 1000 + 1000);
+				phy_post_delay * 1000 + 1000);
 
 	return 0;
 }
@@ -183,57 +774,40 @@ static int fec_enet_uio_mdio_wait(struct fec_enet_private *fep)
 	int ret;
 
 	ret = readl_poll_timeout_atomic(fep->hwp + FEC_IEVENT, ievent,
-					ievent & FEC_ENET_MII, 2, 30000);
+			ievent & FEC_ENET_MII, 2, 30000);
 
 	if (!ret)
 		writel(FEC_ENET_MII, fep->hwp + FEC_IEVENT);
 	return ret;
 }
 
-static int fec_enet_uio_mdio_read(struct mii_bus *bus, int mii_id, int regnum)
+static int fec_enet_uio_mdio_read_c22(struct mii_bus *bus, int mii_id, int regnum)
 {
 	struct fec_enet_private *fep = bus->priv;
 	struct device *dev = &fep->pdev->dev;
 	int ret = 0, frame_start, frame_addr, frame_op;
-	bool is_c45 = !!(regnum & MII_ADDR_C45);
 
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return ret;
 
-	if (is_c45) {
-		frame_start = FEC_MMFR_ST_C45;
+	/* C22 read */
+	frame_op = FEC_MMFR_OP_READ;
+	frame_start = FEC_MMFR_ST;
+	frame_addr = regnum;
 
-		/* write address */
-		frame_addr = (regnum >> 16);
-		writel(frame_start | FEC_MMFR_OP_ADDR_WRITE |
-			FEC_MMFR_PA(mii_id) | FEC_MMFR_RA(frame_addr) |
-			FEC_MMFR_TA | (regnum & 0xFFFF),
-			fep->hwp + FEC_MII_DATA);
-
-		/* wait for end of transfer */
-		ret = fec_enet_uio_mdio_wait(fep);
-		if (ret) {
-			netdev_err(fep->netdev, "MDIO address write timeout\n");
-			goto out;
-		}
-		frame_op = FEC_MMFR_OP_READ_C45;
-	} else {
-		/* C22 read */
-		frame_op = FEC_MMFR_OP_READ;
-		frame_start = FEC_MMFR_ST;
-		frame_addr = regnum;
-	}
 	/* start a read op */
 	writel(frame_start | frame_op |
-		FEC_MMFR_PA(mii_id) | FEC_MMFR_RA(frame_addr) |
-		FEC_MMFR_TA, fep->hwp + FEC_MII_DATA);
+			FEC_MMFR_PA(mii_id) | FEC_MMFR_RA(frame_addr) |
+			FEC_MMFR_TA, fep->hwp + FEC_MII_DATA);
+
 	/* wait for end of transfer */
 	ret = fec_enet_uio_mdio_wait(fep);
 	if (ret) {
 		netdev_err(fep->netdev, "MDIO read timeout\n");
 		goto out;
 	}
+
 	ret = FEC_MMFR_DATA(readl(fep->hwp + FEC_MII_DATA));
 
 out:
@@ -243,45 +817,118 @@ out:
 	return ret;
 }
 
-static int fec_enet_uio_mdio_write(struct mii_bus *bus, int mii_id, int regnum,
-				   u16 value)
+static int fec_enet_uio_mdio_read_c45(struct mii_bus *bus, int mii_id,
+				      int devad, int regnum)
 {
 	struct fec_enet_private *fep = bus->priv;
 	struct device *dev = &fep->pdev->dev;
-	int ret, frame_start, frame_addr;
-	bool is_c45 = !!(regnum & MII_ADDR_C45);
+	int ret = 0, frame_start, frame_op;
 
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return ret;
 
-	if (is_c45) {
-		frame_start = FEC_MMFR_ST_C45;
+	frame_start = FEC_MMFR_ST_C45;
 
-		/* write address */
-		frame_addr = (regnum >> 16);
-		writel(frame_start | FEC_MMFR_OP_ADDR_WRITE |
-			FEC_MMFR_PA(mii_id) | FEC_MMFR_RA(frame_addr) |
+	/* write address */
+	writel(frame_start | FEC_MMFR_OP_ADDR_WRITE |
+			FEC_MMFR_PA(mii_id) | FEC_MMFR_RA(devad) |
 			FEC_MMFR_TA | (regnum & 0xFFFF),
 			fep->hwp + FEC_MII_DATA);
 
-		/* wait for end of transfer */
-		ret = fec_enet_uio_mdio_wait(fep);
-		if (ret) {
-			netdev_err(fep->netdev, "MDIO address write timeout\n");
-			goto out;
-		}
-	} else {
-		/* C22 write */
-		frame_start = FEC_MMFR_ST;
-		frame_addr = regnum;
+	/* wait for end of transfer */
+	ret = fec_enet_uio_mdio_wait(fep);
+	if (ret) {
+		netdev_err(fep->netdev, "MDIO address write timeout\n");
+		goto out;
 	}
+
+	frame_op = FEC_MMFR_OP_READ_C45;
+
+	/* start a read op */
+	writel(frame_start | frame_op |
+	       FEC_MMFR_PA(mii_id) | FEC_MMFR_RA(devad) |
+	       FEC_MMFR_TA, fep->hwp + FEC_MII_DATA);
+
+	/* wait for end of transfer */
+	ret = fec_enet_uio_mdio_wait(fep);
+	if (ret) {
+		netdev_err(fep->netdev, "MDIO read timeout\n");
+		goto out;
+	}
+
+	ret = FEC_MMFR_DATA(readl(fep->hwp + FEC_MII_DATA));
+
+out:
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+
+	return ret;
+}
+
+static int fec_enet_uio_mdio_write_c22(struct mii_bus *bus, int mii_id, int regnum,
+					u16 value)
+{
+	struct fec_enet_private *fep = bus->priv;
+	struct device *dev = &fep->pdev->dev;
+	int ret, frame_start, frame_addr;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+
+	/* C22 write */
+	frame_start = FEC_MMFR_ST;
+	frame_addr = regnum;
 
 	/* start a write op */
 	writel(frame_start | FEC_MMFR_OP_WRITE |
 		FEC_MMFR_PA(mii_id) | FEC_MMFR_RA(frame_addr) |
 		FEC_MMFR_TA | FEC_MMFR_DATA(value),
 		fep->hwp + FEC_MII_DATA);
+
+	/* wait for end of transfer */
+	ret = fec_enet_uio_mdio_wait(fep);
+	if (ret)
+		netdev_err(fep->netdev, "MDIO write timeout\n");
+
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+
+	return ret;
+}
+
+static int fec_enet_uio_mdio_write_c45(struct mii_bus *bus, int mii_id,
+				   int devad, int regnum, u16 value)
+{
+	struct fec_enet_private *fep = bus->priv;
+	struct device *dev = &fep->pdev->dev;
+	int ret, frame_start;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+
+	frame_start = FEC_MMFR_ST_C45;
+
+	/* write address */
+	writel(frame_start | FEC_MMFR_OP_ADDR_WRITE |
+	       FEC_MMFR_PA(mii_id) | FEC_MMFR_RA(devad) |
+	       FEC_MMFR_TA | (regnum & 0xFFFF),
+	       fep->hwp + FEC_MII_DATA);
+
+	/* wait for end of transfer */
+	ret = fec_enet_uio_mdio_wait(fep);
+	if (ret) {
+		netdev_err(fep->netdev, "MDIO address write timeout\n");
+		goto out;
+	}
+
+	/* start a write op */
+	writel(frame_start | FEC_MMFR_OP_WRITE |
+	       FEC_MMFR_PA(mii_id) | FEC_MMFR_RA(devad) |
+	       FEC_MMFR_TA | FEC_MMFR_DATA(value),
+	       fep->hwp + FEC_MII_DATA);
 
 	/* wait for end of transfer */
 	ret = fec_enet_uio_mdio_wait(fep);
@@ -336,7 +983,7 @@ static int fec_enet_uio_mii_init(struct platform_device *pdev)
 	if (node) {
 		of_property_read_u32(node, "clock-frequency", &bus_freq);
 		suppress_preamble = of_property_read_bool(node,
-							  "suppress-preamble");
+				"suppress-preamble");
 	}
 
 	/* Set MII speed to 2.5 MHz (= clk_get_rate() / 2 * phy_speed)
@@ -351,8 +998,8 @@ static int fec_enet_uio_mii_init(struct platform_device *pdev)
 		mii_speed--;
 	if (mii_speed > 63) {
 		dev_err(&pdev->dev,
-			"fec clock (%lu) too fast to get right mii speed\n",
-			clk_get_rate(fep->clk_ipg));
+				"fec clock (%lu) too fast to get right mii speed\n",
+				clk_get_rate(fep->clk_ipg));
 		err = -EINVAL;
 		goto err_out;
 	}
@@ -399,10 +1046,12 @@ static int fec_enet_uio_mii_init(struct platform_device *pdev)
 	}
 
 	fep->mii_bus->name = "fec_enet_mii_bus";
-	fep->mii_bus->read = fec_enet_uio_mdio_read;
-	fep->mii_bus->write = fec_enet_uio_mdio_write;
+	fep->mii_bus->read = fec_enet_uio_mdio_read_c22;
+	fep->mii_bus->write = fec_enet_uio_mdio_write_c22;
+	fep->mii_bus->read_c45 = fec_enet_uio_mdio_read_c45;
+	fep->mii_bus->write_c45 = fec_enet_uio_mdio_write_c45;
 	snprintf(fep->mii_bus->id, MII_BUS_ID_SIZE, "%s-%x",
-		 pdev->name, fep->dev_id + 1);
+			pdev->name, fep->dev_id + 1);
 	fep->mii_bus->priv = fep;
 	fep->mii_bus->parent = &pdev->dev;
 
@@ -448,7 +1097,7 @@ static int fec_uio_mmap(struct uio_info *info, struct vm_area_struct *vma)
 		vma->vm_page_prot = pgprot_device(vma->vm_page_prot);
 
 	ret = remap_pfn_range(vma, vma->vm_start, pfn,
-			      vma->vm_end - vma->vm_start, vma->vm_page_prot);
+			vma->vm_end - vma->vm_start, vma->vm_page_prot);
 	if (ret) {
 		/* Error Handle */
 		pr_info("remap_pfn_range failed");
@@ -484,10 +1133,12 @@ static int __init fec_uio_init(struct fec_dev *fec_dev)
 	fec_uio_info->uio_info.priv = fec_dev;
 
 	ret = uio_register_device(fec_dev->dev, &fec_uio_info->uio_info);
-	if (ret == -517)
-		return ret;
 	if (ret) {
-		dev_err(fec_dev->dev, "fec_uio: UIO registration failed\n");
+		if (ret == -EPROBE_DEFER)
+			pr_info("UIO is not initialized, enetfec probe deferred");
+		else
+			dev_err(fec_dev->dev, "fec_uio: UIO registration failed\n");
+
 		return ret;
 	}
 	return 0;
@@ -527,7 +1178,7 @@ static int fec_enet_uio_init(struct net_device *ndev)
 
 	/* Allocate memory for buffer descriptors. */
 	cbd_base = dma_alloc_coherent(&fep->pdev->dev, bd_size, &bd_dma,
-				      GFP_KERNEL);
+			GFP_KERNEL);
 	if (!cbd_base) {
 		ret = -ENOMEM;
 		goto free_mem;
@@ -540,7 +1191,7 @@ free_mem:
 }
 
 static int
-fec_enet_uio_probe(struct platform_device *pdev)
+enet_fec_probe(struct platform_device *pdev)
 {
 	struct fec_uio_devinfo *dev_info;
 	const struct of_device_id *of_id;
@@ -553,7 +1204,7 @@ fec_enet_uio_probe(struct platform_device *pdev)
 
 	/* Init network device */
 	ndev = alloc_etherdev_mq(sizeof(struct fec_enet_private) +
-				FEC_PRIV_SIZE, FEC_MAX_Q);
+			FEC_PRIV_SIZE, FEC_MAX_Q);
 	if (!ndev)
 		return -ENOMEM;
 
@@ -575,15 +1226,16 @@ fec_enet_uio_probe(struct platform_device *pdev)
 
 	/* allocate memory for uio structure */
 	fec_dev = kzalloc(sizeof(*fec_dev), GFP_KERNEL);
-	if (!fec_dev)
-		return -ENOMEM;
-
+	if (!fec_dev) {
+		ret = -ENOMEM;
+		goto failed_kzalloc;
+	}
 	snprintf(fec_dev->info.name, sizeof(fec_dev->info.name) - 1,
-		 "%s", uio_device_name);
+			"%s", uio_device_name);
 
 	fec_dev->dev = &pdev->dev;
-
 	fec_dev->res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	size = resource_size(fec_dev->res);
 	fep->hwp = devm_ioremap_resource(&pdev->dev, fec_dev->res);
 	if (IS_ERR(fep->hwp)) {
 		ret = PTR_ERR(fep->hwp);
@@ -599,28 +1251,32 @@ fec_enet_uio_probe(struct platform_device *pdev)
 	fep->clk_ipg = devm_clk_get(&pdev->dev, "ipg");
 	if (IS_ERR(fep->clk_ipg)) {
 		ret = PTR_ERR(fep->clk_ipg);
-		goto failed_clk;
+		goto failed_clk_ipg_res_release;
 	}
 
 	fep->clk_ahb = devm_clk_get(&pdev->dev, "ahb");
 	if (IS_ERR(fep->clk_ahb)) {
 		ret = PTR_ERR(fep->clk_ahb);
-		goto failed_clk;
+		goto failed_clk_ahb_res_release;
 	}
 
 	/* enet_out is optional, depends on board */
-	fep->clk_enet_out = devm_clk_get(&pdev->dev, "enet_out");
-	if (IS_ERR(fep->clk_enet_out))
-		fep->clk_enet_out = NULL;
+	fep->clk_enet_out = devm_clk_get_optional(&pdev->dev, "enet_out");
+	if (IS_ERR(fep->clk_enet_out)) {
+		ret = PTR_ERR(fep->clk_enet_out);
+		goto failed_clk_enet_out_res_release;
+	}
 
 	/* clk_ref is optional, depends on board */
-	fep->clk_ref = devm_clk_get(&pdev->dev, "enet_clk_ref");
-	if (IS_ERR(fep->clk_ref))
-		fep->clk_ref = NULL;
+	fep->clk_ref = devm_clk_get_optional(&pdev->dev, "enet_clk_ref");
+	if (IS_ERR(fep->clk_ref)) {
+		ret = PTR_ERR(fep->clk_ref);
+		goto failed_clk_ref_res_release;
+	}
 
 	ret = clk_prepare_enable(fep->clk_enet_out);
 	if (ret)
-		return ret;
+		goto failed_clk;
 
 	ret = clk_prepare_enable(fep->clk_ref);
 	if (ret)
@@ -654,27 +1310,29 @@ fec_enet_uio_probe(struct platform_device *pdev)
 
 	pm_runtime_enable(&pdev->dev);
 	ret = fec_enet_uio_reset_phy(pdev);
-	if (ret)
+	if (ret) {
+		dev_err(&pdev->dev, "fec-uio reset phy FAILED %d\n", ret);
 		goto failed_reset;
-
+	}
 	ret = fec_enet_uio_init(ndev);
-	if (ret)
+	if (ret) {
+		dev_err(&pdev->dev, "fec-uio init FAILED %d\n", ret);
 		goto failed_init;
+	}
 
 	/* Register UIO */
 	ret = fec_uio_init(fec_dev);
 	if (ret) {
-		if (ret == -517) {
+		if (ret == -EPROBE_DEFER)
 			dev_info(&pdev->dev,
-				 "Driver request probe retry: %s\n", __func__);
-			goto out_unmap;
-		} else {
+					"Driver request probe retry: %s\n", __func__);
+		else
 			dev_err(&pdev->dev, "UIO init Failed\n");
-			goto abort;
-		}
+
+		goto failed_uio_init;
 	}
-	dev_info(fec_dev->dev, "UIO device full name %s initialized\n",
-		 fec_dev->info.name);
+	dev_info(fec_dev->dev, "UIO device \"%s\" initialized\n",
+			fec_dev->info.name);
 
 	if (fep->quirks & FEC_QUIRK_ENET_MAC) {
 		/* enable ENET endian swap */
@@ -687,9 +1345,10 @@ fec_enet_uio_probe(struct platform_device *pdev)
 	writel(ecntl, fep->hwp + FEC_ECNTRL);
 
 	ret = fec_enet_uio_mii_init(pdev);
-	if (ret)
+	if (ret) {
+		dev_err(&pdev->dev, "fec-uio mii_init FAILED %d\n", ret);
 		goto failed_mii_init;
-
+	}
 	pm_runtime_get_sync(&fep->pdev->dev);
 	if (ndev->phydev && ndev->phydev->drv)
 		reset_again = false;
@@ -699,67 +1358,105 @@ fec_enet_uio_probe(struct platform_device *pdev)
 	return 0;
 
 failed_mii_init:
+	fec_enet_uio_mii_remove(fep);
+failed_uio_init:
+	uio_unregister_device(&fec_dev->info.uio_info);
 failed_init:
+	if (cbd_base)
+		dma_free_coherent(&fep->pdev->dev, bd_size, cbd_base, bd_dma);
 failed_reset:
 	pm_runtime_disable(&pdev->dev);
 	if (fep->reg_phy)
 		regulator_disable(fep->reg_phy);
-failed_clk_ref:
-	clk_disable_unprepare(fep->clk_enet_out);
 failed_regulator:
 	clk_disable_unprepare(fep->clk_ahb);
 failed_clk_ahb:
 	clk_disable_unprepare(fep->clk_ipg);
 failed_clk_ipg:
-	clk_disable_unprepare(fep->clk_enet_out);
 	clk_disable_unprepare(fep->clk_ref);
+failed_clk_ref:
+	clk_disable_unprepare(fep->clk_enet_out);
 failed_clk:
+	devm_clk_put(&pdev->dev, fep->clk_ref);
+failed_clk_ref_res_release:
+	devm_clk_put(&pdev->dev, fep->clk_enet_out);
+failed_clk_enet_out_res_release:
+	devm_clk_put(&pdev->dev, fep->clk_ahb);
+failed_clk_ahb_res_release:
+	devm_clk_put(&pdev->dev, fep->clk_ipg);
+failed_clk_ipg_res_release:
 	release_bus_freq(BUS_FREQ_HIGH);
 	dev_id--;
 failed_ioremap:
-	free_netdev(ndev);
-
-	return ret;
-out_unmap:
-	dev_id--;
 	kfree(fec_dev);
-	iounmap(fep->hwp);
-	dma_free_coherent(&fep->pdev->dev, bd_size, cbd_base, bd_dma);
+	if (fep->hwp)
+		devm_release_mem_region(&pdev->dev, fec_dev->res->start, size);
+failed_kzalloc:
 	free_netdev(ndev);
-	clk_disable_unprepare(fep->clk_ahb);
-	clk_disable_unprepare(fep->clk_ipg);
-	clk_disable_unprepare(fep->clk_enet_out);
-	clk_disable_unprepare(fep->clk_ref);
-	pm_runtime_disable(&pdev->dev);
 
-	return -EPROBE_DEFER;
-abort:
 	return ret;
 }
 
-static int
+static void 
 fec_enet_uio_remove(struct platform_device *pdev)
 {
 	struct net_device *ndev = platform_get_drvdata(pdev);
 	struct fec_enet_private *fep = netdev_priv(ndev);
 
-	kfree(fec_dev);
-	iounmap(fep->hwp);
+	fec_enet_uio_mii_remove(fep);
+	uio_unregister_device(&fec_dev->info.uio_info);
 	dma_free_coherent(&fep->pdev->dev, bd_size, cbd_base, bd_dma);
 
-	uio_unregister_device(&fec_dev->info.uio_info);
-
-	fec_enet_uio_mii_remove(fep);
+	if (fep->hwp)
+		devm_release_mem_region(&pdev->dev, fec_dev->res->start, size);
 	if (fep->reg_phy)
 		regulator_disable(fep->reg_phy);
 
-	free_netdev(ndev);
-
 	clk_disable_unprepare(fep->clk_ahb);
 	clk_disable_unprepare(fep->clk_ipg);
+	clk_disable_unprepare(fep->clk_ref);
+	clk_disable_unprepare(fep->clk_enet_out);
+	devm_clk_put(&pdev->dev, fep->clk_ref);
+	devm_clk_put(&pdev->dev, fep->clk_enet_out);
+	devm_clk_put(&pdev->dev, fep->clk_ahb);
+	devm_clk_put(&pdev->dev, fep->clk_ipg);
 	pm_runtime_disable(&pdev->dev);
+	release_bus_freq(BUS_FREQ_HIGH);
+	fep->dev_id--;
+	kfree(fec_dev);
+	free_netdev(ndev);
+	dev_info(fec_dev->dev, "\"%s\" successfully removed \n",
+		 fec_dev->info.name);
+}
 
-	return 0;
+static int
+fec_enet_uio_probe(struct platform_device *pdev)
+{
+	const char *comp_str;
+	int ret;
+
+	comp_str = of_get_property(pdev->dev.of_node, "compatible", NULL);
+	if (!comp_str) {
+		dev_err(&pdev->dev, "Ethernet compatible is missing.\n");
+		return -EINVAL;
+	}
+
+	/* This is for the ENET-QOS ethernet (i.MX8MP & i.MX93 supported)*/
+	if (!strcmp(comp_str, "fsl,imx-enet-qos")) {
+		ret = enet_qos_probe(pdev);
+
+		if (ret)
+			dev_err(&pdev->dev, "QOS port probe FAILED %d\n", ret);
+		else
+			printk("ENET-QOS successfully initialized \n");
+	} else {
+		ret = enet_fec_probe(pdev);
+
+		if (ret)
+			dev_err(&pdev->dev, "FEC port probe FAILED %d\n", ret);
+	}
+
+	return ret;
 }
 
 static struct platform_driver fec_enet_uio_driver = {
